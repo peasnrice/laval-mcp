@@ -122,7 +122,7 @@ export async function runCrawl(env: Env, opts: CrawlOptions): Promise<CrawlRepor
       }
     }
     const deadline = startedAt + (opts.timeLimitMs ?? DEFAULTS.runTimeMs);
-    await indexPending(env, store, fetcher, report, runId, opts.maxIndex ?? num(env.MAX_INDEX_PER_RUN, DEFAULTS.maxIndexPerRun), deadline);
+    await indexPending(env, store, fetcher, report, runId, opts.maxIndex ?? num(env.MAX_INDEX_PER_RUN, DEFAULTS.maxIndexPerRun), deadline, now);
   } catch (e) {
     if (e instanceof BlockedError) {
       report.blocked = `${e.reason} — ${e.url}`;
@@ -419,8 +419,8 @@ async function sweepRemovals(env: Env, store: Store, fetcher: Fetcher, report: C
 
 // ---------- Indexing ----------
 
-async function indexPending(env: Env, store: Store, fetcher: Fetcher, report: CrawlReport, runId: string, max: number, deadline: number) {
-  const docs = await store.pending(max);
+async function indexPending(env: Env, store: Store, fetcher: Fetcher, report: CrawlReport, runId: string, max: number, deadline: number, now: Date) {
+  const docs = await store.pending(max, now);
   for (const doc of docs) {
     if (Date.now() >= deadline) {
       report.stopped_for_time = true;
@@ -471,6 +471,7 @@ async function indexOne(env: Env, store: Store, fetcher: Fetcher, doc: DocRow, r
     }
     if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
     let body: string;
+    let emptyWhy = "no extractable text (scanned PDF?)";
     if (isPdf(res.contentType, res.body)) {
       const pdf = await pdfExtract(env.AI, res.body, doc.url.split("/").pop() || "document.pdf");
       body = pdf.text;
@@ -483,9 +484,11 @@ async function indexOne(env: Env, store: Store, fetcher: Fetcher, doc: DocRow, r
       const atts = await attachmentDocs(main, parent);
       await store.upsertDiscovered(atts);
       report.dead += await dropOrphans(env, store, [doc.id], new Set(atts.map((a) => a.id)), runId, "attachment");
+      // E.g. by-law L-13022: laval.ca shows only the title, with no text and no PDF to follow.
+      emptyWhy = atts.length ? `page has no text of its own; its ${atts.length} PDF(s) are indexed separately` : "page has only a title: no text and no PDF link on laval.ca";
     }
     if (!hasBody(body)) {
-      await dead(env, store, doc, "empty", runId, "no extractable text (scanned PDF?)");
+      await dead(env, store, doc, "empty", runId, emptyWhy);
       report.dead++;
       return;
     }
@@ -574,13 +577,15 @@ async function indexSplit(env: Env, store: Store, doc: DocRow, text: string, pag
     DEFAULTS.maxTextBytes,
   );
   const chunks = chunkText(toc).slice(0, DEFAULTS.maxChunksPerDoc);
-  await writeIndex(env, store, doc, toc, chunks, chunks.map((c) => `${docTitle}\n${c}`), hash, runId, title);
+  // The stored text of a split document is its table of contents, which can stay the same
+  // when the content changes: a new source hash always logs (as before), so pass true.
+  await writeIndex(env, store, doc, toc, chunks, chunks.map((c) => `${docTitle}\n${c}`), hash, runId, title, true);
   report.indexed++;
   report.sections_queued = (report.sections_queued ?? 0) + items.length;
 }
 
 /** Embeds `toEmbed` (one per chunk), upserts the vectors, drops stale ones, saves text and chunks. */
-async function writeIndex(env: Env, store: Store, doc: DocRow, text: string, chunks: string[], toEmbed: string[], hash: string, runId: string, title?: string) {
+async function writeIndex(env: Env, store: Store, doc: DocRow, text: string, chunks: string[], toEmbed: string[], hash: string, runId: string, title?: string, alwaysLog = false) {
   const vectors = await embed(env.AI, toEmbed);
   const date = doc.published_on ? Number(doc.published_on.replaceAll("-", "")) : 0;
   for (let i = 0; i < chunks.length; i += 500) {
@@ -596,7 +601,26 @@ async function writeIndex(env: Env, store: Store, doc: DocRow, text: string, chu
     const stale = Array.from({ length: doc.chunk_count - chunks.length }, (_, k) => `${doc.id}-${chunks.length + k}`);
     await env.VECTORIZE.deleteByIds(stale);
   }
-  await store.saveIndexed(doc, text, chunks, hash, runId, { title });
+  await store.saveIndexed(doc, text, chunks, hash, runId, { title, logChange: alwaysLog || (await bodyChanged(store, doc, text, hash)) });
+}
+
+/** The text after its first "title" paragraph (indexed texts start with "<title>\n\n"); the whole text when it has none. */
+const bodyOf = (text: string) => {
+  const i = text.indexOf("\n\n");
+  return i < 0 ? text : text.slice(i + 2);
+};
+
+/**
+ * False when only the title line changed (e.g. a notice PDF first seen as a page attachment,
+ * then renamed by its kind upgrade): the changelog gets no "updated" row for that.
+ */
+async function bodyChanged(store: Store, doc: DocRow, text: string, hash: string): Promise<boolean> {
+  if (!doc.content_hash || hash === doc.content_hash || doc.source === SECTION_SOURCE) return true;
+  const old = await store.getText(doc.id);
+  if (old === null) return true;
+  // Without a title paragraph on either side, only the whole texts can be compared.
+  if (!old.includes("\n\n") || !text.includes("\n\n")) return old !== text;
+  return bodyOf(old) !== bodyOf(text);
 }
 
 /** gone / empty / too large: delete its vectors too, or they keep stealing search slots. */

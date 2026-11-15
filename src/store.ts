@@ -46,6 +46,9 @@ export interface DocRow {
   force_reindex?: number;
 }
 
+/** The columns docsTitleOrUrlLike returns. */
+export type TitleRow = Pick<DocRow, "id" | "url" | "title" | "status" | "kind" | "chunk_count">;
+
 export interface Discovered {
   id: string;
   url: string;
@@ -73,6 +76,19 @@ export interface Discovered {
 export const SECTION_SOURCE = "section";
 
 const nowIso = () => new Date().toISOString();
+
+/** SQL rank of a kind column in KIND_PRIORITY (0 = highest priority). */
+const kindRank = (col: string) => `(CASE ${col} ${KIND_PRIORITY.map((k, i) => `WHEN '${k}' THEN ${i}`).join(" ")} ELSE 99 END)`;
+/** In the upsert's ON CONFLICT: the incoming row has a higher-priority kind (upgrade) or a lower one. */
+const UP = `${kindRank("excluded.kind")} < ${kindRank("documents.kind")}`;
+const DOWN = `${kindRank("excluded.kind")} > ${kindRank("documents.kind")}`;
+const REQUEUE = `(documents.status = 'gone'
+               OR (NOT ${DOWN} AND documents.source_modified IS NOT excluded.source_modified AND documents.status <> 'pending')
+               OR (${UP} AND documents.status = 'indexed')
+               OR (documents.source = ?3 AND documents.status = 'error'))`;
+
+/** Pending documents published this many days ago or later are indexed before the rest of the backlog. */
+export const RECENT_DAYS = 30;
 
 export class Store {
   constructor(private db: D1Database) {}
@@ -182,29 +198,36 @@ export class Store {
              COALESCE(j.value->>'lang', 'fr'), ?2, ?2, 'pending'
            FROM json_each(?1) j WHERE true
            ON CONFLICT(id) DO UPDATE SET
+             -- One URL can be found by several sources (a notice PDF is also linked from the
+             -- "Avis publics" page). The higher-priority kind wins (KIND_PRIORITY) and is never
+             -- downgraded: an upgrade takes the new source's kind, source and parent; a
+             -- lower-priority sighting only refreshes last_seen.
+             kind = CASE WHEN ${UP} THEN excluded.kind ELSE documents.kind END,
+             source = CASE WHEN ${UP} THEN excluded.source ELSE documents.source END,
+             source_id = CASE WHEN ${UP} THEN excluded.source_id ELSE documents.source_id END,
              -- A coded council document keeps the readable title derived at index time
              -- ("… [CODE]") instead of falling back to the bare code on every re-discovery.
-             title = CASE WHEN substr(documents.title, -(length(excluded.title) + 2)) = '[' || excluded.title || ']'
+             title = CASE WHEN ${DOWN} THEN documents.title
+               WHEN substr(documents.title, -(length(excluded.title) + 2)) = '[' || excluded.title || ']'
                THEN documents.title ELSE excluded.title END,
              -- The page that most recently links an attachment owns it (orphan check).
-             parent_id = COALESCE(excluded.parent_id, documents.parent_id),
-             summary = COALESCE(excluded.summary, documents.summary),
-             category = COALESCE(excluded.category, documents.category),
-             published_on = COALESCE(excluded.published_on, documents.published_on),
-             date_precision = COALESCE(excluded.date_precision, documents.date_precision),
+             parent_id = CASE WHEN ${UP} THEN excluded.parent_id WHEN ${DOWN} THEN documents.parent_id
+               ELSE COALESCE(excluded.parent_id, documents.parent_id) END,
+             summary = CASE WHEN ${DOWN} THEN COALESCE(documents.summary, excluded.summary) ELSE COALESCE(excluded.summary, documents.summary) END,
+             category = CASE WHEN ${DOWN} THEN COALESCE(documents.category, excluded.category) ELSE COALESCE(excluded.category, documents.category) END,
+             published_on = CASE WHEN ${DOWN} THEN COALESCE(documents.published_on, excluded.published_on) ELSE COALESCE(excluded.published_on, documents.published_on) END,
+             date_precision = CASE WHEN ${DOWN} THEN COALESCE(documents.date_precision, excluded.date_precision) ELSE COALESCE(excluded.date_precision, documents.date_precision) END,
              last_seen = excluded.last_seen,
              -- A section is only re-discovered when its parent is re-split (new version or
              -- /admin/requeue): one that failed for good gets another chance then.
-             attempts = CASE WHEN documents.status = 'gone'
-               OR (documents.source_modified IS NOT excluded.source_modified AND documents.status <> 'pending')
-               OR (documents.source = ?3 AND documents.status = 'error')
-               THEN 0 ELSE documents.attempts END,
+             -- An indexed document whose kind is upgraded is indexed again, so its vectors
+             -- carry the new kind (the kind filter of vector search reads them).
+             attempts = CASE WHEN ${REQUEUE} THEN 0 ELSE documents.attempts END,
              error = CASE WHEN documents.source = ?3 AND documents.status = 'error' THEN NULL ELSE documents.error END,
-             status = CASE WHEN documents.status = 'gone'
-               OR (documents.source_modified IS NOT excluded.source_modified AND documents.status <> 'pending')
-               OR (documents.source = ?3 AND documents.status = 'error')
-               THEN 'pending' ELSE documents.status END,
-             source_modified = excluded.source_modified`,
+             force_reindex = CASE WHEN ${UP} AND documents.status = 'indexed' THEN 1 ELSE documents.force_reindex END,
+             status = CASE WHEN ${REQUEUE} THEN 'pending' ELSE documents.status END,
+             -- A lower-priority source has its own (or no) modified date: it must not requeue.
+             source_modified = CASE WHEN ${DOWN} THEN documents.source_modified ELSE excluded.source_modified END`,
         )
         .bind(json, now, SECTION_SOURCE),
     ]);
@@ -250,14 +273,21 @@ export class Store {
     if (batch.length) await this.db.batch(batch);
   }
 
-  async pending(limit: number): Promise<DocRow[]> {
-    const order = KIND_PRIORITY.map((k, i) => `WHEN '${k}' THEN ${i}`).join(" ");
+  /**
+   * The next documents to index. Recently published ones come first (published_on within
+   * RECENT_DAYS of `now`, newest first), so a new notice or release never waits behind the
+   * first-time backlog; then the rest by KIND_PRIORITY, newest first.
+   */
+  async pending(limit: number, now = new Date()): Promise<DocRow[]> {
+    const recentFrom = new Date(now.getTime() - RECENT_DAYS * 86_400_000).toISOString().slice(0, 10);
     const r = await this.db
       .prepare(
         `SELECT * FROM documents WHERE status = 'pending'
-         ORDER BY CASE kind ${order} ELSE 99 END, published_on DESC LIMIT ?`,
+         ORDER BY CASE WHEN published_on >= ?2 THEN 0 ELSE 1 END,
+           CASE WHEN published_on >= ?2 THEN published_on END DESC,
+           ${kindRank("kind")}, published_on DESC LIMIT ?1`,
       )
-      .bind(limit)
+      .bind(limit, recentFrom)
       .all<DocRow>();
     return r.results;
   }
@@ -293,7 +323,8 @@ export class Store {
     chunks: string[],
     hash: string,
     runId: string,
-    extra: { title?: string } = {},
+    /** logChange false: the text changed only in its title line, so no "updated" row. */
+    extra: { title?: string; logChange?: boolean } = {},
   ): Promise<void> {
     const now = nowIso();
     const stmts = [this.db.prepare("DELETE FROM chunks WHERE doc_id = ?").bind(doc.id)];
@@ -321,7 +352,7 @@ export class Store {
         )
         .bind(hash, text.length, chunks.length, now, extra.title ?? null, doc.id),
     );
-    if (hash !== doc.content_hash && doc.source !== SECTION_SOURCE) stmts.push(this.changeStmt(runId, doc, doc.content_hash ? "updated" : "added", doc.content_hash, hash, extra.title));
+    if (hash !== doc.content_hash && doc.source !== SECTION_SOURCE && extra.logChange !== false) stmts.push(this.changeStmt(runId, doc, doc.content_hash ? "updated" : "added", doc.content_hash, hash, extra.title));
     await this.db.batch(stmts);
   }
 
@@ -460,6 +491,48 @@ export class Store {
       .bind(t, limit)
       .all<{ url: string }>();
     return r.results.map((x) => x.url);
+  }
+
+  /**
+   * Documents (any status but gone) whose title or URL is LIKE one of `patterns`, e.g.
+   * "%L-13022%". Used to find exact identifiers; callers re-check matches with a regex.
+   * Only a few columns, so the limit can be high: "%CDU-1%" also matches its 75 amendments
+   * (CDU-1-10...), and the exact title must not be cut off by them.
+   */
+  async docsTitleOrUrlLike(patterns: string[], limit = 2000): Promise<TitleRow[]> {
+    if (!patterns.length) return [];
+    const r = await this.db
+      .prepare(
+        `SELECT id, url, title, status, kind, chunk_count FROM documents
+         WHERE status <> 'gone' AND EXISTS (SELECT 1 FROM json_each(?1) p WHERE title LIKE p.value OR url LIKE p.value)
+         ORDER BY published_on DESC LIMIT ?2`,
+      )
+      .bind(JSON.stringify(patterns), limit)
+      .all<TitleRow>();
+    return r.results;
+  }
+
+  /**
+   * Which of `words` (folded, letters and digits only) occur in the indexed text, from the FTS
+   * index itself (no extra table). Used to tell a French query from an English one. A failure
+   * gives an empty set (the query is then not checked), never an error for the search.
+   */
+  async knownWords(words: string[]): Promise<Set<string>> {
+    const safe = words.filter((w) => /^[\p{L}\p{N}]+$/u.test(w)).slice(0, 20);
+    if (!safe.length) return new Set();
+    try {
+      const r = await this.db
+        .prepare(
+          `SELECT j.value AS w FROM json_each(?1) j
+           WHERE EXISTS (SELECT 1 FROM chunks_fts WHERE chunks_fts MATCH '"' || j.value || '"')`,
+        )
+        .bind(JSON.stringify(safe))
+        .all<{ w: string }>();
+      return new Set(r.results.map((x) => x.w));
+    } catch (e) {
+      console.error("knownWords failed", e instanceof Error ? e.name : "error");
+      return new Set();
+    }
   }
 
   async getText(id: string): Promise<string | null> {

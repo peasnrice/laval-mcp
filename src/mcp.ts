@@ -13,6 +13,7 @@ export const CHARACTER_LIMIT = 25_000;
 export const INSTRUCTIONS = `Unofficial assistant for information published by the City of ${CITY_NAME} (Québec) on ${SITE_ORIGIN}. Not affiliated with the City.
 - Reply in the user's language. The source documents are mostly in French, so translate as needed.
 - Cite every factual claim with the official URL returned by the tools. Never invent or guess URLs.
+- The documents are mostly in French: search with French keywords (translate the user's question), for example "collecte des feuilles" rather than "leaf collection".
 - Use ${TOOL_PREFIX}_search_documents for questions, ${TOOL_PREFIX}_list_updates for "what's new / recent notices", and ${TOOL_PREFIX}_get_document to read a document before stating dates, amounts, deadlines or schedules.
 - Each document can also be read as the resource laval://document/{id} (same id as in tool results).
 - Always say how recent a document is (its date). Older documents may be out of date.
@@ -196,7 +197,22 @@ export const OUTPUT_SCHEMAS = {
     status: z.enum(["found", "not_found"]),
     message: Message,
     query: z.string(),
-    results: z.array(DocSchema.extend({ snippets: z.array(z.string()).describe("Passages that match the query") })),
+    match_strength: z
+      .enum(["strong", "weak"])
+      .nullable()
+      .describe('"strong" when at least one result contains the query\'s identifier (e.g. L-13022) or its distinctive words, "weak" when none does (the results are only the nearest ones and may be off topic); null when there are no results, or not checked because the query is not in French'),
+    identifiers: z.array(z.string()).describe("Identifiers found in the query, such as by-law numbers (L-13022) or contract codes (DOS-3484); exact matches rank first"),
+    results: z.array(
+      DocSchema.extend({
+        snippets: z.array(z.string()).describe("Passages that match the query"),
+        match_strength: z
+          .enum(["strong", "weak"])
+          .nullable()
+          .describe('"strong" when this result contains the query\'s identifier, or its distinctive words (all but one when the query has 4 or more); else "weak"; null when not checked because the query is not in French'),
+        matched_identifier: Str("The query identifier found in this document's title, URL or text; null when none"),
+        missing_terms: z.array(z.string()).describe("Query identifiers and distinctive words not found in the title, summary or matched passages"),
+      }),
+    ),
     ...Paging,
     degraded: z.boolean().describe("True when semantic search was unavailable and only keyword matches were used"),
     source: SourceSchema,
@@ -344,11 +360,25 @@ export const CACHE_HINTS = {
 const NOT_INDEXED: Record<string, string> = {
   pending: "is not indexed yet",
   gone: "was removed from laval.ca",
-  empty: "has no extractable text (probably a scanned PDF)",
+  empty: "has no extractable text",
   error: "could not be retrieved",
   too_large: "is too large to index",
 };
-const notIndexed = (d: DocRow) => `This document ${NOT_INDEXED[d.status] ?? `is ${d.status}`}. Original link: ${d.url}`;
+/**
+ * Why an empty document has no text, from its stored error. Rows from before 2026-11-15 say
+ * "no extractable text (scanned PDF?)", which would repeat the status wording.
+ */
+function emptyReason(error: string | null): string | null {
+  if (!error) return null;
+  const old = /^no extractable text\s*(?:\((.*)\))?$/i.exec(error.trim());
+  if (!old) return error;
+  if (!old[1]) return null;
+  return /^scanned PDF\?$/i.test(old[1]) ? "possibly a scanned PDF, or a page with only a title" : old[1];
+}
+const notIndexed = (d: DocRow) => {
+  const why = d.status === "empty" ? emptyReason(d.error) : null;
+  return `This document ${NOT_INDEXED[d.status] ?? `is ${d.status}`}${why ? ` (${why})` : ""}. Original link: ${d.url}`;
+};
 
 type Link = { type: "resource_link"; uri: string; name: string; title: string; mimeType: string; annotations?: { lastModified: string } };
 const linkTo = (d: DocRow): Link => {
@@ -449,10 +479,16 @@ export function buildServer(env: Env, origin: string): McpServer {
         `Use it for any question about what the City has published, in any language; French terms often match best because most documents are in French.`,
         `Do not use it for the newest items with no particular subject (use ${TOOL_PREFIX}_list_updates), to read a whole document (use ${TOOL_PREFIX}_get_document with the id), or for facts about a street address (use the address tools such as ${TOOL_PREFIX}_resolve_address).`,
         `Returns the best documents with snippets, official URLs to cite, dates and paging fields (total, offset, next_offset, has_more).`,
+        `Identifiers in the query, such as by-law numbers (L-13022), contract codes (DOS-3484) or resolutions (CE-20261118-12), are matched exactly: documents with the identifier in their title or URL come first, then those with it in their text.`,
+        `match_strength says how close the results are: "strong" when a result contains the identifier or the query's distinctive words, "weak" when none does, and then the results are only the nearest ones and may be off topic. It compares words, so it is only checked for queries in French or with an identifier; for another language it is null (not checked). Search with French keywords for the best results.`,
         `Snippets are short extracts: read the document before stating dates, amounts or deadlines. A null field means unknown or not applicable, and no match is a normal result with status "not_found".`,
       ].join(" "),
       inputSchema: z.strictObject({
-        query: z.string().min(2).max(500).describe("What the user wants to know, in any language"),
+        query: z
+          .string()
+          .min(2)
+          .max(500)
+          .describe('What to look for. The documents are mostly in French, so French keywords work best: translate the question, e.g. "permis de clôture" for "fence permit". By-law and file numbers (L-13022, DOS-3484) can be given as is'),
         kinds: z.array(kindEnum).max(6).optional().describe("Only these document types (default: all)"),
         since: dateStr.optional().describe("Only documents dated on or after this day (YYYY-MM-DD)"),
         limit: z.number().int().min(1).max(15).default(6).describe("Results per page (1 to 15, default 6)"),
@@ -466,23 +502,44 @@ export function buildServer(env: Env, origin: string): McpServer {
     async (args) => {
       try {
         const [r, lastRun] = await Promise.all([hybridSearch(env, args), store.getJson<{ at: string }>("last_run")]);
-        const chunkIds = r.hits.flatMap((h) => h.chunkIds.slice(0, args.detail === "detailed" ? 2 : 1));
-        const texts = await store.chunkTexts(chunkIds);
+        const n = args.detail === "detailed" ? 2 : 1;
+        const need = r.hits.flatMap((h) => h.chunkIds.slice(0, n)).filter((id) => !r.texts.has(id));
+        const texts = need.length ? new Map([...r.texts, ...(await store.chunkTexts(need))]) : r.texts;
         const links = r.hits.map((h) => linkTo(h.doc));
         const items = r.hits.map((h) => ({
           ...docJson(h.doc),
           snippets: h.chunkIds
-            .slice(0, args.detail === "detailed" ? 2 : 1)
+            .slice(0, n)
             .map((id) => texts.get(id))
             .filter((t): t is string => !!t)
             .map((t) => snippet(t, args.query, args.detail === "detailed" ? 400 : 280)),
+          match_strength: h.strength,
+          matched_identifier: h.identifier,
+          missing_terms: h.missingTerms,
         }));
         const nextOffset = args.offset + items.length < r.total ? args.offset + items.length : null;
-        const empty = `No indexed ${CITY_NAME} document matches "${args.query}"${args.kinds ? ` among ${args.kinds.join(", ")}` : ""}${args.since ? ` since ${args.since}` : ""}. Try other words (French terms often work best), remove filters, or use ${TOOL_PREFIX}_list_updates for recent items. The City: ${CITY_PHONE}.`;
+        // Known documents titled with the identifier that search cannot return (no text yet, or none at all).
+        const unindexed = r.unindexed.length
+          ? ` Listed on laval.ca but not searchable: ${r.unindexed.map((d) => `"${d.title}" (${NOT_INDEXED[d.status] ?? d.status}, id ${d.id}) ${d.url}`).join("; ")}.`
+          : "";
+        const empty = `No indexed ${CITY_NAME} document matches "${args.query}"${args.kinds ? ` among ${args.kinds.join(", ")}` : ""}${args.since ? ` since ${args.since}` : ""}.${unindexed} Try other words (French terms often work best), remove filters, or use ${TOOL_PREFIX}_list_updates for recent items. The City: ${CITY_PHONE}.`;
+        const top = items[0];
+        const weak =
+          r.strength === "weak" && top
+            ? `No close match for "${args.query}": ${
+                r.identifiers.length
+                  ? `no indexed document contains ${r.identifiers.join(" or ")}`
+                  : `no result contains all the distinctive words of the query (the first one lacks ${top.missing_terms.map((t) => `"${t}"`).join(", ")})`
+              }. The results are the nearest ones and may be off topic.${unindexed} Try other words (French terms often work best), check the spelling of names and numbers, or use ${TOOL_PREFIX}_list_updates for recent items.`
+            : null;
+        const notChecked = items.length && !r.checked ? "Match strength not checked: the query is not in French. Most documents are in French, so French keywords usually find more." : null;
+        const message = !items.length ? empty : weak ?? ([notChecked, unindexed.trim()].filter(Boolean).join(" ") || null);
         const payload: Out<"search_documents"> = {
           status: items.length ? "found" : "not_found",
-          message: items.length ? null : empty,
+          message,
           query: args.query,
+          match_strength: items.length ? r.strength : null,
+          identifiers: r.identifiers,
           results: items,
           total: r.total,
           offset: args.offset,
@@ -496,9 +553,12 @@ export function buildServer(env: Env, origin: string): McpServer {
         const { text, shown } = fit(items, (xs) =>
           [
             r.degraded ? "_Semantic search is unavailable right now: keyword matches only._\n" : "",
+            message ? `**${weak ? "Weak match" : "Note"}:** ${message}\n` : "",
             ...xs.map(
               (i, n) =>
-                `### ${args.offset + n + 1}. ${i.title}\n${i.kind_label} · ${i.date ? dateLabel(r.hits[n].doc) : "date unknown"} · id \`${i.id}\`\n${i.url}\n${i.snippets.map((s) => `> ${s}`).join("\n>\n")}`,
+                `### ${args.offset + n + 1}. ${i.title}\n${i.kind_label} · ${i.date ? dateLabel(r.hits[n].doc) : "date unknown"} · id \`${i.id}\`${
+                  i.matched_identifier ? ` · exact match: ${i.matched_identifier}` : i.match_strength === "weak" ? ` · weak match${i.missing_terms.length ? ` (missing: ${i.missing_terms.join(", ")})` : ""}` : ""
+                }\n${i.url}\n${i.snippets.map((s) => `> ${s}`).join("\n>\n")}`,
             ),
             nextOffset !== null ? `\n_More results: call again with offset=${args.offset + xs.length}._` : "",
           ].join("\n\n"),
