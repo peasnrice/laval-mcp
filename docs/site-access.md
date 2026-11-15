@@ -73,3 +73,19 @@ Read 2026-11-14 during the code review:
 | Workers Logs: each invocation writes an invocation log with "the Request, Response, and related metadata"; fetch invocations get a message with the request method and URL. Whether bodies/headers are recorded is **not stated**. `observability.logs.invocation_logs = false` turns invocation logs off (set in `wrangler.jsonc`); console output is still kept. Retention on Paid: 7 days (pricing changes Dec 1, 2026, so the landing page says "limited time") | https://developers.cloudflare.com/workers/observability/logs/workers-logs/ |
 | HTTP-triggered Workers: "no hard limit on duration" (wall time unlimited); CPU default 30 s, up to 5 min via `limits.cpu_ms`; `waitUntil` ≤ 30 s after the response. So `/admin/crawl` (backfill) is bounded by CPU and our request budget, not wall time | https://developers.cloudflare.com/workers/platform/limits/ |
 | `/author/<slug>/` URLs appear as `author_link` in REST items (kept in `EXCLUDED_PATH_PREFIXES`); `/wp-admin/` is in robots.txt | `test/fixtures/wp-regulation.json`, `test/fixtures/robots.txt` |
+
+## Live check, 2026-11-14 (`scripts/live-check.ts`, 31 Bright Data requests)
+
+| Fact | Evidence |
+|---|---|
+| Totals (`X-WP-Total`, forwarded by Bright Data): press-release 643, regulation 129, registry-document 4537, pages 694; not indexed: events 533, facility 667, posts 49, municipal-permit 52 | `?per_page=1&_fields=id` per type |
+| No English via REST: `press-release?lang=en` and `/en/wp-json/wp/v2/press-release` both return `[]` | `test/fixtures/live/` (raw responses in the run's output dir) |
+| Notices: 6 per page, 32 pages; `noticesPageUrl(2)` returns different, older items | `test/fixtures/live/notices-page{1-live,2}.html` |
+| Bright Data can return HTTP 200 with a self-reloading `<title>One moment, please...</title>` page instead of JSON (1 of 31 requests); now detected and retried once | `test/fixtures/live/challenge-200.html` |
+| Some by-laws are empty shells: no body, no PDF on the page, nothing in REST (`acf: []`), e.g. L-13022, L-13196 → correctly marked `empty` | `test/fixtures/live/bylaw-shell-empty.html`, `wp-regulation-10331-full.json` |
+| Coded agendas start "Ordre du jour de la séance publique du Comité exécutif du mercredi 18 novembre 2026 à 9 h 00" (no "tenue le") | `test/fixtures/live/agenda-142801.pdf` |
+| Pages link many PDFs: 64 pages modified in 21 days linked 536 PDFs (258 on assemblées-publiques-consultation alone) | live `pages?modified_after=…` |
+| Extraction checked on real data: 4 releases, 4 pages, 2 by-laws with bodies (linking 4 and 2 PDFs), 3 coded + 3 plain registry PDFs, 3 notice PDFs, 2 attachments, all with clean text | report in the run's output dir |
+
+Sizing: backfill listings ≈ 94 requests (7 + 2 + 46 + 7 WP pages + 32 notices pages); fetches ≈ 4537 registry PDFs
++ ~192 notice PDFs + by-law shells + page attachments (≥ 536; the site-wide number is unknown). Weekly sweep ≈ 94 requests.

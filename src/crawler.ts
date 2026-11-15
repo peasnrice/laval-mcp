@@ -271,8 +271,8 @@ async function discoverNotices(store: Store, fetcher: Fetcher, report: CrawlRepo
 // ---------- Removal sweep ----------
 
 /**
- * Lists every live id per source (`_fields=id`, 100 per request, ~70 requests for
- * WordPress + ~32 for notices) and marks what disappeared as gone. Aborts without
+ * Lists every live id per source (`_fields=id`, 100 per request: ~62 requests for
+ * WordPress + 32 for notices, totals of 2026-11-14) and marks what disappeared as gone. Aborts without
  * removing anything if a listing fails or looks implausibly short.
  */
 async function sweepRemovals(env: Env, store: Store, fetcher: Fetcher, report: CrawlReport, runId: string) {

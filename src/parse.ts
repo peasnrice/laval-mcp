@@ -80,10 +80,13 @@ export function registryCode(raw: string): { isCode: boolean; date?: string } {
   return m ? { isCode: true, date: `${m[1]}-${m[2]}-${m[3]}` } : { isCode: false };
 }
 
-/** "PROCÈS-VERBAL D'UNE SÉANCE À HUIS CLOS DU COMITÉ EXÉCUTIF DE LA VILLE DE LAVAL tenue le mercredi 11 novembre 2026 à 9 h 07 …" */
+/**
+ * Minutes: "PROCÈS-VERBAL D'UNE SÉANCE À HUIS CLOS DU COMITÉ EXÉCUTIF DE LA VILLE DE LAVAL tenue le mercredi 11 novembre 2026 à 9 h 07 …"
+ * Agendas: "Ordre du jour de la séance publique du Comité exécutif du mercredi 18 novembre 2026 à 9 h 00" (/documents/142801/).
+ */
 export function titleFromMinutes(text: string): string | null {
   const flat = text.replace(/\s+/g, " ");
-  const m = /((?:PROCÈS-VERBAL|ORDRE DU JOUR)[^.;:]{10,200}?\btenue? le\s+\p{L}+\s+\d{1,2}(?:er)?\s+\p{L}+\s+\d{4}(?:\s+à\s+\d{1,2}\s*h\s*\d{0,2})?)/iu.exec(flat);
+  const m = /((?:PROCÈS-VERBAL|ORDRE DU JOUR)[^.;:]{10,200}?\b(?:tenue? le|du)\s+\p{L}+\s+\d{1,2}(?:er)?\s+\p{L}+\s+\d{4}(?:\s+à\s+\d{1,2}\s*h\s*\d{0,2})?)/iu.exec(flat);
   if (!m) return null;
   const t = m[1].trim();
   // Sentence case for the all-caps part, keep the rest as written.

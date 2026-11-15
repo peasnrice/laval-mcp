@@ -29,8 +29,11 @@ export const asText = (r: FetchResult) => decoder.decode(r.body);
 
 function looksLikeChallenge(status: number, headers: Headers | null, body: ArrayBuffer): boolean {
   if (headers?.get("cf-mitigated") === "challenge") return true;
-  if (status !== 403 && status !== 503) return false;
   const head = decoder.decode(body.slice(0, 4000));
+  // Seen live through Bright Data (2026-11-14): HTTP 200 with a self-reloading
+  // "<title>One moment, please...</title>" page instead of the JSON asked for.
+  if (/<title>\s*(?:One moment, please|Just a moment)\.\.\.\s*<\/title>/i.test(head)) return true;
+  if (status !== 403 && status !== 503) return false;
   return /Just a moment\.\.\.|challenges\.cloudflare\.com|cf-chl-/i.test(head);
 }
 
@@ -38,7 +41,8 @@ function looksLikeChallenge(status: number, headers: Headers | null, body: Array
  * Polite, budgeted fetcher. One request at a time. In direct mode requests are
  * ≥ MIN_DELAY_MS apart with an honest User-Agent. In brightdata mode requests go
  * through Bright Data's Web Unlocker (the target status is in x-brd-status-code).
- * Never retries a bot check: raises BlockedError so the crawler backs off.
+ * Direct mode never retries a bot check: raises BlockedError so the crawler backs off.
+ * Bright Data mode retries a challenge page once (a new unlock attempt), then backs off.
  */
 export class PoliteFetcher implements Fetcher {
   requests = 0;
@@ -60,6 +64,15 @@ export class PoliteFetcher implements Fetcher {
   }
 
   async get(url: string): Promise<FetchResult> {
+    try {
+      return await this.once(url);
+    } catch (e) {
+      if (this.mode === "brightdata" && e instanceof BlockedError && e.reason === "bot check") return this.once(url);
+      throw e;
+    }
+  }
+
+  private async once(url: string): Promise<FetchResult> {
     if (this.requests >= this.budget) throw new BudgetExhausted();
     this.requests++;
     if (this.mode === "direct") {

@@ -4,3 +4,4 @@ node_modules/
 .wrangler/
 .admin-token
 .claude/settings.local.json
+.live-check/
