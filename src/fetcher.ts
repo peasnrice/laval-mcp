@@ -53,7 +53,8 @@ export class PoliteFetcher implements Fetcher {
   constructor(
     private env: Env,
     private budget: number,
-    private fetchImpl: typeof fetch = fetch,
+    // Wrapped: Workers throws "Illegal invocation" when fetch is called as a method of another object.
+    private fetchImpl: typeof fetch = (input, init) => fetch(input, init),
     private sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),
   ) {
     this.mode = env.FETCH_MODE === "direct" ? "direct" : "brightdata";

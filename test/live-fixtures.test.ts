@@ -65,3 +65,19 @@ describe("live: empty by-law shells", () => {
     expect(JSON.stringify(rest)).not.toMatch(/\.pdf/i);
   });
 });
+
+describe("live: Workers runtime", () => {
+  it("calls the global fetch unbound (Workers throws 'Illegal invocation' otherwise)", async () => {
+    const { vi } = await import("vitest");
+    vi.stubGlobal("fetch", function (this: unknown) {
+      if (this !== undefined && this !== globalThis) throw new TypeError("Illegal invocation: function called with incorrect `this` reference.");
+      return Promise.resolve(brd("[]", 200, "application/json"));
+    });
+    try {
+      const r = await new PoliteFetcher(env, 5).get("https://www.laval.ca/wp-json/wp/v2/pages");
+      expect(r.status).toBe(200);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
