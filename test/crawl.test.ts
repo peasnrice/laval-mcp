@@ -102,7 +102,7 @@ describe("crawler", () => {
     expect(r.sweep?.removed).toBe(0);
   });
 
-  it("backs off for an hour on a bot check and does not penalise documents", async () => {
+  it("backs off on a bot check and does not penalise documents", async () => {
     const { env } = makeEnv();
     const site = new FakeSite();
     site.blockNext = true;

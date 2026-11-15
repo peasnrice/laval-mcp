@@ -4,7 +4,7 @@
 // Safe to stop and restart at any time: discovery cursors, the pending queue and every
 // indexed document are saved in D1 as the Worker goes, so a re-run continues where the
 // last one stopped. This script also rides out network errors, a crawl lock left by a
-// dropped connection (expires after 20 min) and the Worker's 1-hour back-off.
+// dropped connection (expires after 20 min) and the Worker's 20-minute back-off.
 // --budget caps the Bright Data requests this invocation may spend (default: no cap).
 // Documents are indexed newest first per kind, so stopping early keeps the most recent.
 const base = process.argv[2]?.replace(/\/$/, "");
@@ -75,7 +75,7 @@ for (let run = 1; ; run++) {
     `${stamp()} run ${run}: indexed ${r.indexed}, unchanged ${r.unchanged}, dead ${r.dead}, failed ${r.failed}, pending ${r.pending_left}, requests ${r.requests} (total ${totalRequests}) ${disc}`,
   );
   if (r.errors?.length) console.log("  errors:", r.errors.slice(0, 3).join(" | "));
-  if (r.blocked) console.log(`  blocked: ${r.blocked} — the Worker backs off for an hour; waiting.`);
+  if (r.blocked) console.log(`  blocked: ${r.blocked} — the Worker backs off for 20 min; waiting.`);
   const discovering = Object.values(r.discovered ?? {}).some((v: any) => !v.done);
   if (!r.blocked && !discovering && !r.budget_exhausted && r.pending_left === 0) {
     console.log(`${stamp()} Backfill complete. ${totalRequests} requests.`);

@@ -37,8 +37,8 @@
     // Full "was anything removed?" check every N days (~110 requests).
     "SWEEP_DAYS": "7",
     // Bright Data requests per UTC day for the hourly backlog runs ($1.50 per 1,000).
-    // 0 = hourly backlog runs off (set e.g. 500 ≈ $0.75/day once approved).
-    "DAILY_REQUEST_BUDGET": "0"
+    // Approved 2026-11-15: 500/day ≈ $0.75/day until the backlog is done (0 = off).
+    "DAILY_REQUEST_BUDGET": "500"
   }
   // Secrets: ADMIN_TOKEN, BRIGHT_DATA_API_KEY (wrangler secret put …)
 }

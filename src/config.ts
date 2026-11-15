@@ -85,7 +85,8 @@ export const DEFAULTS = {
   maxJsonParamBytes: 900_000,
   chunkChars: 1400,
   maxAttempts: 3,
-  backoffMs: 60 * 60 * 1000,
+  /** Pause after a bot check or block; the hourly backlog run retries after it. */
+  backoffMs: 20 * 60 * 1000,
   lockMs: 20 * 60 * 1000,
   wpPerPage: 100,
   /** Overlap applied to the modified_after cursor so nothing slips between runs. */
