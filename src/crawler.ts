@@ -16,6 +16,8 @@ export interface CrawlOptions {
   indexOnly?: boolean;
   fetcher?: Fetcher;
   now?: Date;
+  /** Stop starting new documents after this long (default DEFAULTS.runTimeMs). */
+  timeLimitMs?: number;
 }
 
 export interface CrawlReport {
@@ -31,6 +33,8 @@ export interface CrawlReport {
   requests: number;
   blocked?: string;
   budget_exhausted?: boolean;
+  /** Stopped indexing early to stay inside the platform's time limit. */
+  stopped_for_time?: boolean;
   errors: string[];
 }
 
@@ -85,6 +89,7 @@ export async function runScheduled(env: Env, cron: string, now = new Date(), fet
 
 export async function runCrawl(env: Env, opts: CrawlOptions): Promise<CrawlReport> {
   const store = new Store(env.DB);
+  const startedAt = Date.now();
   const runId = crypto.randomUUID();
   const now = opts.now ?? new Date();
   const report: CrawlReport = { run_id: runId, discovered: {}, indexed: 0, unchanged: 0, failed: 0, dead: 0, requests: 0, errors: [] };
@@ -114,7 +119,8 @@ export async function runCrawl(env: Env, opts: CrawlOptions): Promise<CrawlRepor
         if (report.sweep?.ran && !report.sweep.aborted) await store.setMeta("last_sweep", String(now.getTime()));
       }
     }
-    await indexPending(env, store, fetcher, report, runId, opts.maxIndex ?? num(env.MAX_INDEX_PER_RUN, DEFAULTS.maxIndexPerRun));
+    const deadline = startedAt + (opts.timeLimitMs ?? DEFAULTS.runTimeMs);
+    await indexPending(env, store, fetcher, report, runId, opts.maxIndex ?? num(env.MAX_INDEX_PER_RUN, DEFAULTS.maxIndexPerRun), deadline);
   } catch (e) {
     if (e instanceof BlockedError) {
       report.blocked = `${e.reason} — ${e.url}`;
@@ -406,9 +412,13 @@ async function sweepRemovals(env: Env, store: Store, fetcher: Fetcher, report: C
 
 // ---------- Indexing ----------
 
-async function indexPending(env: Env, store: Store, fetcher: Fetcher, report: CrawlReport, runId: string, max: number) {
+async function indexPending(env: Env, store: Store, fetcher: Fetcher, report: CrawlReport, runId: string, max: number, deadline: number) {
   const docs = await store.pending(max);
   for (const doc of docs) {
+    if (Date.now() >= deadline) {
+      report.stopped_for_time = true;
+      break;
+    }
     try {
       await indexOne(env, store, fetcher, doc, report, runId);
     } catch (e) {

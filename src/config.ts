@@ -88,6 +88,12 @@ export const DEFAULTS = {
   /** Pause after a bot check or block; the hourly backlog run retries after it. */
   backoffMs: 20 * 60 * 1000,
   lockMs: 20 * 60 * 1000,
+  /**
+   * Stop starting new documents after 10 min: a Cron Trigger may run 15 min of wall time
+   * (developers.cloudflare.com/workers/platform/limits/), and the first hourly run took
+   * 14 min 45 s (2026-11-15). Being cut off would skip cleanup and leave the lock held.
+   */
+  runTimeMs: 10 * 60 * 1000,
   wpPerPage: 100,
   /** Overlap applied to the modified_after cursor so nothing slips between runs. */
   cursorOverlapMs: 60 * 60 * 1000,

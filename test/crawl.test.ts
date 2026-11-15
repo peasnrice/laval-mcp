@@ -383,3 +383,19 @@ describe("WordPress listing pages that fail with 5xx (live: pages page 5 → 502
     expect(site.log.find((u) => u.includes("/wp/v2/pages"))).toMatch(/[?&]page=3(&|$)/);
   });
 });
+
+describe("time limit (Cron Triggers stop at 15 min)", () => {
+  it("stops starting new documents once the run's time is up, and cleans up", async () => {
+    const { env } = makeEnv();
+    const site = new FakeSite();
+    await runCrawl(env, { trigger: "admin", fetcher: site, maxIndex: 0 });
+    const before = (await new Store(env.DB).counts()).pending;
+    const r = await runCrawl(env, { trigger: "admin", fetcher: site, timeLimitMs: 0, indexOnly: true });
+    expect(r.stopped_for_time).toBe(true);
+    expect(r.indexed).toBe(0);
+    expect((await new Store(env.DB).counts()).pending).toBe(before);
+    const next = await runCrawl(env, { trigger: "admin", fetcher: site, indexOnly: true, maxIndex: 3 });
+    expect(next.skipped).toBeUndefined();
+    expect(next.indexed).toBe(3);
+  });
+});
