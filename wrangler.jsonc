@@ -16,7 +16,7 @@
     {
       "binding": "DB",
       "database_name": "laval-mcp",
-      "database_id": "REPLACE_WITH_DATABASE_ID",
+      "database_id": "399d6c85-fc30-4c21-872d-dfb705322a72",
       "migrations_dir": "migrations"
     }
   ],
