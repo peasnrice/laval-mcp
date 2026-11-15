@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runCrawl } from "../src/crawler";
-import { Store } from "../src/store";
+import { DEFAULTS } from "../src/config";
+import { SECTION_SOURCE, Store } from "../src/store";
 import { FakeSite, fixtureText, makeEnv } from "./helpers";
 
 /** Nothing may contact laval.ca except through the fetcher (Bright Data in production). */
@@ -146,26 +147,78 @@ describe("council documents", () => {
 });
 
 describe("size limits", () => {
+  // Under the split spec (split-long-documents.md §1-3) an over-limit document is not truncated any
+  // more: the parent becomes a table of contents and its text is indexed in sections.
   it("keeps stored text under D1's row limit and splits big discovery batches", async () => {
     vi.stubGlobal("fetch", noDirectFetch);
     const { env } = makeEnv();
+    const db: any = env.DB;
+    // Record every bound string (D1: 2,000,000 bytes per value) and each documents upsert's rows.
+    const binds: { sql: string; args: unknown[] }[] = [];
+    const prepare = db.prepare;
+    db.prepare = (sql: string) => {
+      const st = prepare(sql);
+      const bind = st.bind.bind(st);
+      st.bind = (...args: unknown[]) => {
+        binds.push({ sql, args });
+        return bind(...args);
+      };
+      return st;
+    };
+    const bytes = (s: string) => new TextEncoder().encode(s).length;
     const site = new FakeSite();
-    const huge = "<p>" + "Règlement sur le stationnement. ".repeat(60_000) + "</p>"; // ~1.9 MB
+    const END = "Fin du règlement numéro";
+    const huge = (i: number) => "<p>" + "Règlement sur le stationnement. ".repeat(60_000) + `</p><p>${END} ${i}.</p>`; // ~1.9 MB
     site.wp["pages"] = Array.from({ length: 3 }, (_, i) => ({
       id: 9100 + i,
       link: `https://www.laval.ca/grande-page-${i}/`,
       title: { rendered: `Grande page ${i}` },
       date: "2026-10-01T10:00:00",
       modified: "2026-10-01T10:00:00",
-      content: { rendered: huge },
+      content: { rendered: huge(i) },
     }));
-    await fullCrawl(env, site);
+    const last = await fullCrawl(env, site);
+    expect(last.errors).toEqual([]);
+    expect(last.pending_left ?? 0).toBe(0);
     const store = new Store(env.DB);
-    const doc = (await store.getDoc("https://www.laval.ca/grande-page-0/"))!;
-    expect(doc.status).toBe("indexed");
-    const text = (await store.getText(doc.id))!;
-    expect(new TextEncoder().encode(text).length).toBeLessThanOrEqual(1_500_000);
-    expect(text).toContain("text truncated");
+
+    // Discovery batches were split: no documents upsert carries two of the big pages.
+    const upserts = binds.filter((b) => /INSERT INTO documents/.test(b.sql)).map((b) => String(b.args[0]));
+    for (const u of upserts) expect((u.match(/grande-page-\d\/"/g) ?? []).length).toBeLessThanOrEqual(1);
+    // No bound value reaches D1's 2 MB limit.
+    const maxBound = Math.max(...binds.flatMap((b) => b.args.map((a) => (typeof a === "string" ? bytes(a) : 0))));
+    expect(maxBound).toBeLessThan(2_000_000);
+
+    for (let i = 0; i < 3; i++) {
+      const doc = (await store.getDoc(`https://www.laval.ca/grande-page-${i}/`))!;
+      expect(doc.status).toBe("indexed");
+      // The parent is a short table of contents, not a truncated copy.
+      const ptext = (await store.getText(doc.id))!;
+      expect(ptext).not.toContain("text truncated");
+      expect(ptext.length).toBeLessThan(20_000);
+      const secs = db.raw.prepare("SELECT id, status, chunk_count FROM documents WHERE parent_id = ? AND source = ?").all(doc.id, SECTION_SOURCE) as any[];
+      expect(secs.length).toBeGreaterThan(1);
+      let all = "";
+      for (const s of secs) {
+        expect(s.status).toBe("indexed");
+        expect(ptext).toContain(s.id);
+        const t = (await store.getText(s.id))!;
+        expect(bytes(t)).toBeLessThanOrEqual(DEFAULTS.maxTextBytes);
+        expect(s.chunk_count).toBeLessThanOrEqual(DEFAULTS.maxChunksPerDoc);
+        all += t;
+      }
+      // Nothing lost: the end of the page is searchable in some section.
+      // BUG: src/crawler.ts:211 caps a REST body at maxTextBytes (capText) when it is staged at
+      // discovery, so everything past 1.5 MB of an HTML page is dropped before it can be split.
+      expect(all.includes(`${END} ${i}.`), "end of page indexed").toBe(true);
+      expect(all.includes("text truncated"), "a section is truncated").toBe(false);
+      expect(all.split("Règlement sur le stationnement.").length - 1).toBeGreaterThanOrEqual(60_000);
+    }
+    // Every stored row stays under D1's row limit.
+    for (const table of ["document_text", "staged_text"]) {
+      const max = (db.raw.prepare(`SELECT MAX(length(CAST(text AS BLOB))) AS n FROM ${table}`).get() as any).n ?? 0;
+      expect(max, table).toBeLessThan(2_000_000);
+    }
   });
 });
 

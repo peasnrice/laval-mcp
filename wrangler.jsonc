@@ -13,7 +13,10 @@
   // 09:00 UTC (04:00/05:00 in Laval): daily deltas (must match DAILY_CRON in src/crawler.ts).
   // :30 every hour: works through the first-time backlog within DAILY_REQUEST_BUDGET;
   // makes no requests at all once the backlog is empty.
-  "triggers": { "crons": ["0 9 * * *", "30 * * * *"] },
+  // 08:00 UTC: open-data import from www.donneesquebec.ca only (must match OPENDATA_CRON in
+  // src/config.ts). Workers Paid allows 250 Cron Triggers per account
+  // (developers.cloudflare.com/workers/platform/limits/, checked 2026-11-15).
+  "triggers": { "crons": ["0 9 * * *", "30 * * * *", "0 8 * * *"] },
   "d1_databases": [
     {
       "binding": "DB",

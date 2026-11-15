@@ -54,6 +54,12 @@ export function monthAwareSince(doc: DocRow, since?: string): boolean {
   return doc.published_on >= since;
 }
 
+/** An FTS5 MATCH expression the parser rejects (bad syntax), as opposed to a database failure. */
+export function isFtsQueryError(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : String(e);
+  return /\bfts5\b|syntax error|malformed MATCH|unterminated string|unknown special query/i.test(msg) && !/SQLITE_(CORRUPT|IOERR|BUSY|LOCKED|FULL|CANTOPEN|NOMEM)|no such table/i.test(msg);
+}
+
 export async function hybridSearch(
   env: Env,
   q: { query: string; kinds?: Kind[]; since?: string; limit: number; offset: number },
@@ -78,8 +84,16 @@ export async function hybridSearch(
         return null;
       }
     })(),
-    fts ? store.keywordSearch(fts, 200).catch((e) => (logErrorName("fts failed", e), [])) : Promise.resolve([]),
+    // Only a query the FTS5 parser rejects falls back to vector-only search; a database failure surfaces.
+    fts
+      ? store.keywordSearch(fts, 200).catch((e) => {
+          if (!isFtsQueryError(e)) throw e;
+          logErrorName("fts query rejected", e);
+          return null;
+        })
+      : Promise.resolve([]),
   ]);
+  if (vec === null && kw === null) throw new Error("keyword and vector search both failed");
 
   const scores = new Map<string, { chunks: { id: string; s: number }[] }>();
   const add = (list: { id: string; doc_id: string }[]) =>
@@ -92,7 +106,7 @@ export async function hybridSearch(
       scores.set(c.doc_id, e);
     });
   if (vec) add(vec);
-  add(kw);
+  if (kw) add(kw);
 
   const ranked = [...scores.entries()]
     .map(([docId, e]) => {
@@ -100,6 +114,9 @@ export async function hybridSearch(
       return { docId, score: (cs[0]?.s ?? 0) + 0.25 * cs.slice(1, 3).reduce((t, c) => t + c.s, 0), chunkIds: cs.slice(0, 2).map((c) => c.id) };
     })
     .sort((a, b) => b.score - a.score);
+
+  // No candidate means no documents query below: check the table is readable before answering "no match".
+  if (!ranked.length) await store.probeDocuments();
 
   // Filter (status, kind, date) on the documents themselves before paginating.
   const docs = new Map((await store.docsByIds(ranked.map((r) => r.docId))).map((d) => [d.id, d]));

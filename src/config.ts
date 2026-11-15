@@ -84,6 +84,19 @@ export const DEFAULTS = {
   maxTextBytes: 1_500_000,
   maxJsonParamBytes: 900_000,
   chunkChars: 1400,
+  /**
+   * Documents too long to index whole (> maxChunksPerDoc chunks or > maxTextBytes) are
+   * split into sections of at most this many characters (splitSections in src/text.ts).
+   */
+  sectionChars: 300_000,
+  /** Sections shorter than this are merged into the next one. */
+  minSectionChars: 2_000,
+  /**
+   * unpdf (the fallback when toMarkdown fails) runs inside the Worker: on the 24.6 MB
+   * Code de l'urbanisme it peaked near 240 MB (heap + buffers, Node 22, 2026-11-15),
+   * well over a Worker's 128 MB. Larger PDFs fail cleanly instead of crashing the run.
+   */
+  unpdfMaxBytes: 8 * 1024 * 1024,
   maxAttempts: 3,
   /** Pause after a bot check or block; the hourly backlog run retries after it. */
   backoffMs: 20 * 60 * 1000,
@@ -97,6 +110,47 @@ export const DEFAULTS = {
   wpPerPage: 100,
   /** Overlap applied to the modified_after cursor so nothing slips between runs. */
   cursorOverlapMs: 60 * 60 * 1000,
+};
+
+// ---------- Open data (Données Québec) for the address tools ----------
+
+/** The only host the open-data importer may contact (never laval.ca, never Bright Data). */
+export const OPENDATA_HOST = "www.donneesquebec.ca";
+export const OPENDATA_ORIGIN = `https://${OPENDATA_HOST}`;
+export const packageShowUrl = (name: string) => `${OPENDATA_ORIGIN}/recherche/api/3/action/package_show?id=${encodeURIComponent(name)}`;
+export const datasetPageUrl = (name: string) => `${OPENDATA_ORIGIN}/recherche/dataset/${encodeURIComponent(name)}`;
+/** 08:00 UTC daily: the importer only (must match wrangler.jsonc). */
+export const OPENDATA_CRON = "0 8 * * *";
+export const OPENDATA_LICENCE = "CC-BY 4.0";
+
+export type DatasetId = "addresses" | "districts" | "zoning" | "sectors" | "roadwork" | "permits";
+
+/** CKAN package names, verified 2026-11-15 with package_show. Import order matters: addresses first (permits are geocoded against them). */
+export const DATASETS: Record<DatasetId, { pkg: string }> = {
+  addresses: { pkg: "geolocalisation-des-adresses" },
+  districts: { pkg: "limites-des-districts-electoraux-des-dernieres-elections-municipales" },
+  zoning: { pkg: "cdu-type-milieux" },
+  sectors: { pkg: "limites-des-secteurs-d-amenagement" },
+  roadwork: { pkg: "chantiers-routiers" },
+  permits: { pkg: "permis-de-construction" },
+};
+export const DATASET_IDS = Object.keys(DATASETS) as DatasetId[];
+
+export const OPENDATA = {
+  /** Largest CSV we accept (permis-de-construction was 40.8 MB on 2026-11-15). */
+  maxBytes: 120 * 1024 * 1024,
+  apiTimeoutMs: 30_000,
+  downloadTimeoutMs: 5 * 60_000,
+  maxRedirects: 3,
+  /** Rows per JSON parameter stay small; one batch stays under DEFAULTS.maxJsonParamBytes. */
+  maxStmtBytes: 200_000,
+  maxStmtsPerBatch: 100,
+  deleteChunk: 10_000,
+  lockMs: 20 * 60 * 1000,
+  /** Don't start another dataset after this (a cron may run 15 min of wall time). */
+  runTimeMs: 11 * 60 * 1000,
+  permitsSince: "2016-01-01",
+  roadworkKeepDays: 7,
 };
 
 export const userAgent = (projectUrl?: string) =>

@@ -1,9 +1,11 @@
 import { WebStandardStreamableHTTPServerTransport, createMcpHandler, isLegacyRequest } from "@modelcontextprotocol/server";
+import { DATASET_IDS, OPENDATA_CRON, type DatasetId } from "./config";
 import { runCrawl, runScheduled } from "./crawler";
 import { describeEmbedding } from "./extract";
 import type { Env } from "./env";
 import { ICON_SVG, landingPage } from "./landing";
 import { buildServer } from "./mcp";
+import { runOpenData, type OdFetch } from "./opendata";
 import { Store } from "./store";
 
 const CORS = {
@@ -46,6 +48,10 @@ async function handleMcp(request: Request, env: Env, origin: string): Promise<Re
   const modern = createMcpHandler(() => buildServer(env, origin), { legacy: "reject", responseMode: "json" });
   return modern.fetch(request);
 }
+
+/** The open-data importer's only HTTP client; it restricts every URL to www.donneesquebec.ca. */
+// Wrapped: Workers throws "Illegal invocation" when fetch is called as a method of another object.
+const openDataFetch: OdFetch = (url, init) => fetch(url, init);
 
 function authorized(request: Request, env: Env) {
   const h = request.headers.get("Authorization") ?? "";
@@ -96,10 +102,42 @@ export default {
         });
         return json(report);
       }
+      if (url.pathname === "/admin/opendata") {
+        // Manual open-data import (Données Québec only): ?dataset=addresses,permits&force=1
+        const names = (url.searchParams.get("dataset") ?? "").split(",").map((d) => d.trim()).filter(Boolean);
+        const unknown = names.filter((d) => !DATASET_IDS.includes(d as DatasetId));
+        if (unknown.length) return json({ error: `unknown dataset: ${unknown.join(", ")}`, datasets: DATASET_IDS }, 400);
+        return json(await runOpenData(env, { fetch: openDataFetch, datasets: names as DatasetId[], force: url.searchParams.get("force") === "1" }));
+      }
       if (url.pathname === "/admin/unblock") {
         await store.deleteMeta("backoff_until");
         await store.releaseLock("crawl");
         return json({ ok: true });
+      }
+      if (url.pathname === "/admin/requeue") {
+        // e.g. a long PDF indexed truncated before documents were split into sections.
+        const target = url.searchParams.get("id") ?? url.searchParams.get("url");
+        if (!target) return json({ error: "id or url required" }, 400);
+        const doc = await store.requeue(target);
+        if (!doc) return json({ error: "not found" }, 404);
+        if (doc.requeued_as === "parent" && doc.parent) {
+          return json({
+            ok: true,
+            id: doc.parent.id,
+            url: doc.parent.url,
+            previous_status: doc.status, // the section's
+            parent_previous_status: doc.parent.status,
+            note: "a section with no text left: its parent document was requeued instead (its re-split re-queues the section)",
+            section_id: doc.section_id,
+          });
+        }
+        return json({
+          ok: true,
+          id: doc.id,
+          url: doc.url,
+          previous_status: doc.status,
+          ...(doc.requeued_as === "section_text" ? { note: "a section: re-indexed from its staged or stored text (to re-fetch it, requeue its parent)", parent_id: doc.parent_id } : {}),
+        });
       }
       if (url.pathname === "/admin/runs") return json(await store.lastRuns(20));
       if (url.pathname === "/admin/check-embeddings") return json(await describeEmbedding(env.AI));
@@ -109,6 +147,11 @@ export default {
   },
 
   async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    if (event.cron === OPENDATA_CRON) {
+      // Open data only: no laval.ca crawl, no Bright Data, its own lock.
+      ctx.waitUntil(runOpenData(env, { fetch: openDataFetch }).then((r) => console.log("opendata", event.cron, JSON.stringify(r))));
+      return;
+    }
     ctx.waitUntil(runScheduled(env, event.cron).then((r) => console.log("crawl", event.cron, JSON.stringify(r))));
   },
 } satisfies ExportedHandler<Env>;

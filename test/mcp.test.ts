@@ -38,7 +38,7 @@ for (const era of ["legacy", "modern"] as const) {
     it("lists the three laval_ tools with read-only annotations", async () => {
       const c = await connect(era);
       const { tools } = await c.listTools();
-      expect(tools.map((t) => t.name).sort()).toEqual(["laval_get_document", "laval_list_updates", "laval_search_documents"]);
+      expect(tools.map((t) => t.name).sort()).toEqual(["laval_get_councillor", "laval_get_document", "laval_get_roadwork", "laval_get_zoning", "laval_list_permits_near", "laval_list_updates", "laval_resolve_address", "laval_search_documents"]);
       for (const t of tools) expect(t.annotations?.readOnlyHint).toBe(true);
       await c.close();
     });
@@ -50,7 +50,8 @@ for (const era of ["legacy", "modern"] as const) {
       expect(textOf(r)).toContain("https://www.laval.ca/organisation-municipale/salle-presse/communiques-presse/politique-deneigement-2026/");
       const j: any = await c.callTool({ name: "laval_search_documents", arguments: { query: "déneigement", response_format: "json", kinds: ["news_release"] } });
       expect(j.structuredContent.results.every((x: any) => x.kind === "news_release")).toBe(true);
-      expect(j.structuredContent.sources.length).toBeGreaterThan(0);
+      expect(j.structuredContent.results.length).toBeGreaterThan(0);
+      for (const x of j.structuredContent.results) expect(x.url).toMatch(/^https:\/\/www\.laval\.ca\//);
       await c.close();
     });
 
@@ -72,7 +73,8 @@ for (const era of ["legacy", "modern"] as const) {
       const bad: any = await c.callTool({ name: "laval_search_documents", arguments: { query: "parc", kind: "page" } }).catch((e) => ({ isError: true, content: [{ text: String(e) }] }));
       expect(bad.isError).toBe(true);
       const missing: any = await c.callTool({ name: "laval_get_document", arguments: { id_or_url: "doesnotexist" } });
-      expect(missing.isError).toBe(true);
+      expect(missing.isError).toBeFalsy();
+      expect(missing.structuredContent).toMatchObject({ status: "not_found", document: null });
       expect(textOf(missing)).toContain("laval_search_documents");
       await c.close();
     });

@@ -1,4 +1,4 @@
-import { CITY_NAME, CITY_PHONE, SITE_ORIGIN, TOOL_PREFIX } from "./config";
+import { CITY_NAME, CITY_PHONE, OPENDATA_HOST, OPENDATA_ORIGIN, SITE_ORIGIN, TOOL_PREFIX } from "./config";
 
 export interface Status {
   lastRun: string | null;
@@ -17,7 +17,8 @@ const T = {
     copy: "Copier",
     how: "Comment l'ajouter",
     covered: "Ce qui est couvert",
-    coveredList: "Communiqués de presse, avis publics, règlements, documents du greffe (ordres du jour et procès-verbaux), pages de services et leurs PDF. Mis à jour une fois par jour.",
+    coveredList: "Communiqués de presse, avis publics, règlements, documents du greffe (ordres du jour et procès-verbaux), pages de services et leurs PDF. Mis à jour une fois par jour. Pour une adresse à Laval : district électoral et conseiller, zonage, chantiers routiers et permis de construction à proximité, à partir des données ouvertes de la Ville sur Données Québec.",
+    data: "Données : Ville de Laval, Données Québec, licence CC-BY 4.0",
     examples: "Exemples de questions",
     prompts: "Dans Claude et d'autres assistants, des raccourcis prêts à l'emploi apparaissent aussi dans le menu du connecteur : quoi de neuf, trouver un règlement, décisions du conseil, expliquer un document.",
     ex: ["Quels avis publics ont été publiés cette semaine?", "Que dit la nouvelle politique de déneigement?", "Quand le comité exécutif s'est-il réuni dernièrement et qu'a-t-il décidé?"],
@@ -33,7 +34,8 @@ const T = {
     copy: "Copy",
     how: "How to add it",
     covered: "What's covered",
-    coveredList: "Press releases, public notices, by-laws, clerk's documents (agendas and minutes), service pages and their PDFs. Refreshed once a day.",
+    coveredList: "Press releases, public notices, by-laws, clerk's documents (agendas and minutes), service pages and their PDFs. Refreshed once a day. For a Laval address: electoral district and councillor, zoning, nearby roadwork and building permits, from the City's open data on Données Québec.",
+    data: "Data: Ville de Laval, Données Québec, CC-BY 4.0 licence",
     examples: "Example questions",
     prompts: "In Claude and other assistants, ready-made shortcuts also appear in the connector's menu: what's new, find a by-law, council decisions, explain a document.",
     ex: ["Which public notices were published this week?", "What does the new snow-removal policy say?", "When did the executive committee last meet and what did it decide?"],
@@ -77,6 +79,7 @@ ${s.blocked ? `<li>${lang === "fr" ? "Accès au site de la Ville en pause" : "Ci
 </ul></div>
 <h2>${t.limits}</h2><p class="muted">${esc(t.limitsText)}</p>
 <p class="muted">Source: <a href="${SITE_ORIGIN}">${SITE_ORIGIN}</a></p>
+<p class="muted">${esc(t.data)} · <a href="${OPENDATA_ORIGIN}/recherche/organization/ville-de-laval">${OPENDATA_HOST}</a></p>
 </main></body></html>`;
 }
 

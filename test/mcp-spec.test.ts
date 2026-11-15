@@ -338,7 +338,7 @@ for (const era of ["legacy", "modern"] as const) {
     it("three read-only tools, unchanged", async () => {
       const c = await connect(main, era);
       const { tools } = await c.listTools();
-      expect(tools.map((t) => t.name)).toEqual(["laval_search_documents", "laval_list_updates", "laval_get_document"]);
+      expect(tools.map((t) => t.name)).toEqual(["laval_search_documents", "laval_list_updates", "laval_get_document", "laval_resolve_address", "laval_get_councillor", "laval_get_zoning", "laval_get_roadwork", "laval_list_permits_near"]);
       for (const t of tools) expect(t.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
       await c.close();
     });
@@ -353,10 +353,10 @@ for (const era of ["legacy", "modern"] as const) {
       expect(links(md).map((l: any) => l.uri)).toEqual(ids.map((id: string) => `laval://document/${id}`));
       for (const l of links(md)) expect(l).toMatchObject({ mimeType: "text/markdown" });
       // Citations are still in the text
-      for (const u of j.structuredContent.sources) expect(texts(md)).toContain(u);
+      for (const u of j.structuredContent.results.map((r: any) => r.url)) expect(texts(md)).toContain(u);
       // Every link resolves
       const r: any = await c.readResource({ uri: links(md)[0].uri });
-      expect(r.contents[0].text).toContain(j.structuredContent.sources[0]);
+      expect(r.contents[0].text).toContain(j.structuredContent.results[0].url);
       await c.close();
     });
 

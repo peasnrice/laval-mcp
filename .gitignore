@@ -5,3 +5,7 @@ node_modules/
 .admin-token
 .claude/settings.local.json
 .live-check/
+.claude/worktrees/
+
+# Eval run output
+evals/results.json

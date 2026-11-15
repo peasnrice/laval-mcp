@@ -1,10 +1,10 @@
-import { DEFAULTS, EXCLUDED_PATH_PREFIXES, SITE_ORIGIN, WP_SOURCES, noticesPageUrl, type WpSource } from "./config";
+import { DEFAULTS, EXCLUDED_PATH_PREFIXES, SITE_ORIGIN, TOOL_PREFIX, WP_SOURCES, noticesPageUrl, type WpSource } from "./config";
 import { num, type Env } from "./env";
-import { embed, isPdf, pdfToText } from "./extract";
+import { embed, isPdf, pdfExtract } from "./extract";
 import { BlockedError, BudgetExhausted, PoliteFetcher, asText, type FetchResult, type Fetcher } from "./fetcher";
 import { parseNoticesPage, registryCode, registryCodeOf, titleFromMinutes, parseWpList, robotsDisallows, wpListUrl, type WpItem } from "./parse";
-import { Store, type Discovered, type DocRow } from "./store";
-import { capText, chunkText, docId, hasBody, htmlToText, mainHtml, pdfLinks, sha256Hex } from "./text";
+import { SECTION_SOURCE, Store, type Discovered, type DocRow } from "./store";
+import { capText, chunkText, docId, hasBody, htmlToText, mainHtml, needsSplit, pdfLinks, sha256Hex, splitSections } from "./text";
 
 export interface CrawlOptions {
   trigger: "cron" | "admin";
@@ -35,6 +35,8 @@ export interface CrawlReport {
   budget_exhausted?: boolean;
   /** Stopped indexing early to stay inside the platform's time limit. */
   stopped_for_time?: boolean;
+  /** Sections queued by splitting long documents this run (indexed from staged text later). */
+  sections_queued?: number;
   errors: string[];
 }
 
@@ -205,8 +207,9 @@ function wpDiscovered(src: WpSource, it: WpItem, id: string): Discovered {
     published_on: published,
     date_precision: published ? "day" : null,
     source_modified: it.modified,
-    // Empty REST bodies (by-law shells around a PDF) get fetched as pages instead.
-    staged_text: hasBody(text) ? capText(`${title}\n\n${text}`, DEFAULTS.maxTextBytes) : null,
+    // Empty REST bodies (by-law shells around a PDF) get fetched as pages instead. Not capped:
+    // a body over the D1 row limit is staged in parts and split into sections at index time.
+    staged_text: hasBody(text) ? `${title}\n\n${text}` : null,
   };
 }
 
@@ -275,7 +278,7 @@ async function discoverWp(env: Env, store: Store, fetcher: Fetcher, src: WpSourc
     // REST bodies are the source of truth for their links; shells (no body) are
     // fetched as pages and reconciled in indexOne instead.
     const withBody = docs.filter((d) => d.staged_text).map((d) => d.id);
-    report.dead += await dropOrphans(env, store, withBody, new Set(attachments.map((a) => a.id)), runId);
+    report.dead += await dropOrphans(env, store, withBody, new Set(attachments.map((a) => a.id)), runId, "attachment");
     if (listed.length < perPage) break;
     pass.page++;
     // Back to full pages once past the stretch that needed small ones.
@@ -310,10 +313,14 @@ async function attachmentDocs(html: string, parent: Discovered): Promise<Discove
   return out;
 }
 
-/** Attachments a page no longer links are gone (their vectors go too). */
-async function dropOrphans(env: Env, store: Store, parentIds: string[], linked: Set<string>, runId: string): Promise<number> {
-  const orphans = (await store.childrenOf(parentIds)).filter((c) => !linked.has(c.id));
-  for (const o of orphans) await dead(env, store, o, "gone", runId, "no longer linked from its page");
+/**
+ * Children of `source` ("attachment" or SECTION_SOURCE) not in `linked` are gone (their
+ * vectors go too): attachments a page no longer links, sections of a previous version.
+ */
+async function dropOrphans(env: Env, store: Store, parentIds: string[], linked: Set<string>, runId: string, source: string): Promise<number> {
+  const orphans = (await store.childrenOf(parentIds)).filter((c) => c.source === source && !linked.has(c.id));
+  const why = source === SECTION_SOURCE ? "no longer a section of its document" : "no longer linked from its page";
+  for (const o of orphans) await dead(env, store, o, "gone", runId, why);
   return orphans.length;
 }
 
@@ -440,8 +447,12 @@ async function indexOne(env: Env, store: Store, fetcher: Fetcher, doc: DocRow, r
   // so re-indexing the same PDF stays "unchanged".
   const code = doc.kind === "council_document" ? registryCodeOf(doc.title) : null;
   const baseTitle = code ?? doc.title;
+  const isSection = doc.source === SECTION_SOURCE;
   let text = await store.stagedText(doc.id); // already checked with hasBody at discovery
+  let pages: number[] | null = null;
   if (text === null) {
+    // A section's text is staged when its document is split; without it there is nothing to fetch.
+    if (isSection) throw new Error("section text missing: re-index its parent document");
     if (!(await robotsAllowed(store, doc.url))) {
       await dead(env, store, doc, "gone", runId, "disallowed by robots.txt");
       report.dead++;
@@ -461,7 +472,9 @@ async function indexOne(env: Env, store: Store, fetcher: Fetcher, doc: DocRow, r
     if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
     let body: string;
     if (isPdf(res.contentType, res.body)) {
-      body = await pdfToText(env.AI, res.body, doc.url.split("/").pop() || "document.pdf");
+      const pdf = await pdfExtract(env.AI, res.body, doc.url.split("/").pop() || "document.pdf");
+      body = pdf.text;
+      pages = pdf.pages?.map((p) => p + baseTitle.length + 2) ?? null; // offsets in `text` below
     } else {
       const main = mainHtml(new TextDecoder().decode(res.body));
       body = htmlToText(main);
@@ -469,7 +482,7 @@ async function indexOne(env: Env, store: Store, fetcher: Fetcher, doc: DocRow, r
       const parent: Discovered = { id: doc.id, url: doc.url, source: doc.source, kind: doc.kind, title: doc.title, published_on: doc.published_on, date_precision: doc.date_precision };
       const atts = await attachmentDocs(main, parent);
       await store.upsertDiscovered(atts);
-      report.dead += await dropOrphans(env, store, [doc.id], new Set(atts.map((a) => a.id)), runId);
+      report.dead += await dropOrphans(env, store, [doc.id], new Set(atts.map((a) => a.id)), runId, "attachment");
     }
     if (!hasBody(body)) {
       await dead(env, store, doc, "empty", runId, "no extractable text (scanned PDF?)");
@@ -478,8 +491,15 @@ async function indexOne(env: Env, store: Store, fetcher: Fetcher, doc: DocRow, r
     }
     text = `${baseTitle}\n\n${body}`;
   }
+  // Too long to index whole: index it as sections (child documents) instead of truncating.
+  const split = !isSection && needsSplit(text);
   // D1 rows are capped at 2 MB: keep the stored text under maxTextBytes.
-  text = capText(text, DEFAULTS.maxTextBytes);
+  if (!split) {
+    const capped = capText(text, DEFAULTS.maxTextBytes);
+    // Sections are sized to fit (splitSections), so this should not happen; say so if it does.
+    if (capped !== text) report.errors.push(`${doc.url}: text truncated to ${DEFAULTS.maxTextBytes} bytes (over maxTextBytes)`);
+    text = capped;
+  }
   // Coded minutes/agendas: use the document's own first line as the title.
   let title: string | undefined;
   if (code) {
@@ -487,13 +507,81 @@ async function indexOne(env: Env, store: Store, fetcher: Fetcher, doc: DocRow, r
     if (t) title = `${t} [${code}]`;
   }
   const hash = await sha256Hex(text);
-  if (hash === doc.content_hash && doc.chunk_count > 0) {
+  // A document re-queued by /admin/requeue is re-indexed even when its text is unchanged.
+  if (hash === doc.content_hash && doc.chunk_count > 0 && !doc.force_reindex) {
     await store.markUnchanged(doc, title);
     report.unchanged++;
     return;
   }
-  const chunks = chunkText(text).slice(0, DEFAULTS.maxChunksPerDoc);
-  const vectors = await embed(env.AI, chunks.map((c) => `${title ?? doc.title}\n${c}`));
+  if (split) return indexSplit(env, store, doc, text, pages, hash, title, report, runId);
+  // Split last time but short enough now: its old sections go.
+  if (!isSection && doc.content_hash) report.dead += await dropOrphans(env, store, [doc.id], new Set(), runId, SECTION_SOURCE);
+  let chunks = chunkText(text);
+  if (chunks.length > DEFAULTS.maxChunksPerDoc) {
+    // Sections are sized to fit (splitSections), so this should not happen; say so if it does.
+    report.errors.push(`${doc.url}: ${chunks.length - DEFAULTS.maxChunksPerDoc} of ${chunks.length} chunks not indexed (over maxChunksPerDoc)`);
+    chunks = chunks.slice(0, DEFAULTS.maxChunksPerDoc);
+  }
+  // A section's breadcrumb (its summary) leads each chunk, so keyword search on "T4 urbain
+  // marge de recul" finds Titre 7 Chapitre 5; the embedded text has it through the title.
+  const crumb = isSection && doc.summary ? `${doc.summary}\n` : "";
+  await writeIndex(env, store, doc, text, chunks.map((c) => crumb + c), chunks.map((c) => `${title ?? doc.title}\n${c}`), hash, runId, title);
+  report.indexed++;
+}
+
+/**
+ * Splits a long document into sections (splitSections), queues each as a child document
+ * with its text staged (indexed by later runs without any request), drops sections from a
+ * previous version, and indexes the document itself as a short table of contents.
+ */
+async function indexSplit(env: Env, store: Store, doc: DocRow, text: string, pages: number[] | null, hash: string, title: string | undefined, report: CrawlReport, runId: string) {
+  const docTitle = title ?? doc.title;
+  const base = doc.url.split("#")[0];
+  // The header each section's staged text starts with; sections are sized with it included.
+  const header = (sectionTitle: string, page: number | null) =>
+    `${docTitle} — ${sectionTitle}\n\nSection de / part of: ${docTitle} (id ${doc.id})${page ? ` · page ${page}` : ""}`;
+  const sections = splitSections(text, pages ?? undefined, { header });
+  const items: Discovered[] = [];
+  for (const s of sections) {
+    const url = `${base}#${s.anchor}`;
+    const full = `${docTitle} — ${s.title}`;
+    items.push({
+      id: await docId(url),
+      url,
+      source: SECTION_SOURCE,
+      kind: doc.kind,
+      category: doc.category,
+      title: full,
+      summary: s.title,
+      parent_id: doc.id,
+      published_on: doc.published_on,
+      date_precision: doc.date_precision,
+      // A new version of the document re-queues every section.
+      source_modified: hash,
+      lang: doc.lang,
+      staged_text: `${header(s.title, s.page)}\n\n${s.text}`,
+    });
+  }
+  await store.upsertDiscovered(items);
+  report.dead += await dropOrphans(env, store, [doc.id], new Set(items.map((i) => i.id)), runId, SECTION_SOURCE);
+  const toc = capText(
+    [
+      docTitle,
+      `Ce document est trop long pour être indexé d'un seul tenant : il est divisé en ${items.length} sections, chacune consultable avec ${TOOL_PREFIX}_get_document (id ci-dessous).`,
+      `This document is too long to index whole: it is split into ${items.length} sections, each readable with ${TOOL_PREFIX}_get_document (id below).`,
+      `Table des matières / Contents:\n${sections.map((s, i) => `- ${s.title}${s.page ? ` (p. ${s.page})` : ""} — id ${items[i].id}`).join("\n")}`,
+    ].join("\n\n"),
+    DEFAULTS.maxTextBytes,
+  );
+  const chunks = chunkText(toc).slice(0, DEFAULTS.maxChunksPerDoc);
+  await writeIndex(env, store, doc, toc, chunks, chunks.map((c) => `${docTitle}\n${c}`), hash, runId, title);
+  report.indexed++;
+  report.sections_queued = (report.sections_queued ?? 0) + items.length;
+}
+
+/** Embeds `toEmbed` (one per chunk), upserts the vectors, drops stale ones, saves text and chunks. */
+async function writeIndex(env: Env, store: Store, doc: DocRow, text: string, chunks: string[], toEmbed: string[], hash: string, runId: string, title?: string) {
+  const vectors = await embed(env.AI, toEmbed);
   const date = doc.published_on ? Number(doc.published_on.replaceAll("-", "")) : 0;
   for (let i = 0; i < chunks.length; i += 500) {
     await env.VECTORIZE.upsert(
@@ -509,7 +597,6 @@ async function indexOne(env: Env, store: Store, fetcher: Fetcher, doc: DocRow, r
     await env.VECTORIZE.deleteByIds(stale);
   }
   await store.saveIndexed(doc, text, chunks, hash, runId, { title });
-  report.indexed++;
 }
 
 /** gone / empty / too large: delete its vectors too, or they keep stealing search slots. */
@@ -517,6 +604,8 @@ async function dead(env: Env, store: Store, doc: DocRow, status: "gone" | "empty
   const ids = Array.from({ length: doc.chunk_count }, (_, k) => `${doc.id}-${k}`);
   for (let i = 0; i < ids.length; i += 500) await env.VECTORIZE.deleteByIds(ids.slice(i, i + 500));
   await store.markDead(doc, status, runId, error);
+  // A split document takes its sections with it.
+  if (doc.source !== SECTION_SOURCE) await dropOrphans(env, store, [doc.id], new Set(), runId, SECTION_SOURCE);
 }
 
 /** Page sizes tried in turn when a WordPress listing page fails with a 5xx (each divides the previous). */

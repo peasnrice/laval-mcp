@@ -1,6 +1,22 @@
 import { DEFAULTS, KIND_PRIORITY, type Kind } from "./config";
+import { pairCut } from "./text";
 
 const byteLength = (s: string) => new TextEncoder().encode(s).length;
+
+/** Characters per staged_text row: at most 4 UTF-8 bytes each, so a part stays under D1's 2 MB row limit. */
+const STAGED_PART_CHARS = 400_000;
+
+/** Cuts `text` into pieces of at most `max` UTF-16 units (max + 1 when max = 1 meets an emoji), never inside a surrogate pair; joined, they give `text` back. */
+export function textParts(text: string, max: number): string[] {
+  max = max >= 1 ? Math.floor(max) : 1; // 0, negative or NaN would never move forward
+  const out: string[] = [];
+  for (let i = 0; i < text.length || !out.length; ) {
+    const end = pairCut(text, Math.min(text.length, i + max), i);
+    out.push(text.slice(i, end));
+    i = end;
+  }
+  return out;
+}
 
 export interface DocRow {
   id: string;
@@ -26,6 +42,8 @@ export interface DocRow {
   text_length: number | null;
   chunk_count: number;
   indexed_at: string | null;
+  /** 1 after /admin/requeue: re-index even if the text hash is unchanged. */
+  force_reindex?: number;
 }
 
 export interface Discovered {
@@ -41,9 +59,18 @@ export interface Discovered {
   published_on?: string | null;
   date_precision?: string | null;
   source_modified?: string | null;
+  /** Defaults to "fr" for a new row; never changes an existing one. */
+  lang?: string | null;
   /** Text already in hand (REST content); null = must be fetched. */
   staged_text?: string | null;
 }
+
+/**
+ * `source` of a section of a long document (see splitSections): a child row with
+ * parent_id = the document, its text staged at split time. Sections stay out of the
+ * changelog and list_updates; the parent's own entry covers them.
+ */
+export const SECTION_SOURCE = "section";
 
 const nowIso = () => new Date().toISOString();
 
@@ -132,6 +159,7 @@ export class Store {
       published_on: d.published_on ?? null,
       date_precision: d.date_precision ?? null,
       source_modified: d.source_modified ?? null,
+      lang: d.lang ?? null,
     }));
     const json = JSON.stringify(rows);
     const ids = JSON.stringify(rows.map((r) => r.id));
@@ -147,10 +175,11 @@ export class Store {
       this.db
         .prepare(
           `INSERT INTO documents (id, url, source, source_id, kind, category, title, summary, parent_id,
-             published_on, date_precision, source_modified, first_seen, last_seen, status)
+             published_on, date_precision, source_modified, lang, first_seen, last_seen, status)
            SELECT j.value->>'id', j.value->>'url', j.value->>'source', j.value->>'source_id', j.value->>'kind',
              j.value->>'category', j.value->>'title', j.value->>'summary', j.value->>'parent_id',
-             j.value->>'published_on', j.value->>'date_precision', j.value->>'source_modified', ?2, ?2, 'pending'
+             j.value->>'published_on', j.value->>'date_precision', j.value->>'source_modified',
+             COALESCE(j.value->>'lang', 'fr'), ?2, ?2, 'pending'
            FROM json_each(?1) j WHERE true
            ON CONFLICT(id) DO UPDATE SET
              -- A coded council document keeps the readable title derived at index time
@@ -164,15 +193,20 @@ export class Store {
              published_on = COALESCE(excluded.published_on, documents.published_on),
              date_precision = COALESCE(excluded.date_precision, documents.date_precision),
              last_seen = excluded.last_seen,
+             -- A section is only re-discovered when its parent is re-split (new version or
+             -- /admin/requeue): one that failed for good gets another chance then.
              attempts = CASE WHEN documents.status = 'gone'
                OR (documents.source_modified IS NOT excluded.source_modified AND documents.status <> 'pending')
+               OR (documents.source = ?3 AND documents.status = 'error')
                THEN 0 ELSE documents.attempts END,
+             error = CASE WHEN documents.source = ?3 AND documents.status = 'error' THEN NULL ELSE documents.error END,
              status = CASE WHEN documents.status = 'gone'
                OR (documents.source_modified IS NOT excluded.source_modified AND documents.status <> 'pending')
+               OR (documents.source = ?3 AND documents.status = 'error')
                THEN 'pending' ELSE documents.status END,
              source_modified = excluded.source_modified`,
         )
-        .bind(json, now),
+        .bind(json, now, SECTION_SOURCE),
     ]);
     await this.stageTexts(items);
     const after = await this.db
@@ -189,21 +223,29 @@ export class Store {
    * tripped "D1 DB is overloaded … within a 10 second window" on real pages (2026-11-15).
    */
   private async stageTexts(items: Discovered[]): Promise<void> {
-    const sql = `INSERT INTO staged_text (doc_id, text)
-       SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM documents WHERE id = ?1 AND status = 'pending')
+    const pending = "EXISTS (SELECT 1 FROM documents WHERE id = ?1 AND status = 'pending')";
+    const first = `INSERT INTO staged_text (doc_id, text) SELECT ?1, ?2 WHERE ${pending}
        ON CONFLICT(doc_id) DO UPDATE SET text = excluded.text`;
+    const clear = `DELETE FROM staged_text_parts WHERE doc_id = ?1 AND ${pending}`;
+    const more = `INSERT INTO staged_text_parts (doc_id, part, text) SELECT ?1, ?2, ?3 WHERE ${pending}`;
     let batch: D1PreparedStatement[] = [];
     let bytes = 0;
-    for (const d of items) {
-      if (!d.staged_text) continue;
-      const n = byteLength(d.staged_text);
+    const add = async (st: D1PreparedStatement, n: number) => {
       if (batch.length && bytes + n > DEFAULTS.maxJsonParamBytes) {
         await this.db.batch(batch);
         batch = [];
         bytes = 0;
       }
-      batch.push(this.db.prepare(sql).bind(d.id, d.staged_text));
+      batch.push(st);
       bytes += n;
+    };
+    for (const d of items) {
+      if (!d.staged_text) continue;
+      // A body can be bigger than one D1 row (2 MB): the rest goes in numbered parts.
+      const parts = textParts(d.staged_text, STAGED_PART_CHARS);
+      await add(this.db.prepare(first).bind(d.id, parts[0]), byteLength(parts[0]));
+      await add(this.db.prepare(clear).bind(d.id), 0);
+      for (let i = 1; i < parts.length; i++) await add(this.db.prepare(more).bind(d.id, i, parts[i]), byteLength(parts[i]));
     }
     if (batch.length) await this.db.batch(batch);
   }
@@ -222,7 +264,17 @@ export class Store {
 
   async stagedText(id: string): Promise<string | null> {
     const r = await this.db.prepare("SELECT text FROM staged_text WHERE doc_id = ?").bind(id).first<{ text: string }>();
-    return r?.text ?? null;
+    if (!r) return null;
+    const more = await this.db.prepare("SELECT text FROM staged_text_parts WHERE doc_id = ? ORDER BY part").bind(id).all<{ text: string }>();
+    return r.text + more.results.map((p) => p.text).join("");
+  }
+
+  /** Statements that drop a document's staged text (all its parts). */
+  private unstage(id: string): D1PreparedStatement[] {
+    return [
+      this.db.prepare("DELETE FROM staged_text WHERE doc_id = ?").bind(id),
+      this.db.prepare("DELETE FROM staged_text_parts WHERE doc_id = ?").bind(id),
+    ];
   }
 
   async counts(): Promise<Record<string, number>> {
@@ -261,15 +313,15 @@ export class Store {
       this.db
         .prepare("INSERT INTO document_text (doc_id, text) VALUES (?, ?) ON CONFLICT(doc_id) DO UPDATE SET text = excluded.text")
         .bind(doc.id, text),
-      this.db.prepare("DELETE FROM staged_text WHERE doc_id = ?").bind(doc.id),
+      ...this.unstage(doc.id),
       this.db
         .prepare(
           `UPDATE documents SET status = 'indexed', error = NULL, attempts = 0, content_hash = ?, text_length = ?,
-             chunk_count = ?, indexed_at = ?, title = COALESCE(?, title) WHERE id = ?`,
+             chunk_count = ?, indexed_at = ?, force_reindex = 0, title = COALESCE(?, title) WHERE id = ?`,
         )
         .bind(hash, text.length, chunks.length, now, extra.title ?? null, doc.id),
     );
-    if (hash !== doc.content_hash) stmts.push(this.changeStmt(runId, doc, doc.content_hash ? "updated" : "added", doc.content_hash, hash, extra.title));
+    if (hash !== doc.content_hash && doc.source !== SECTION_SOURCE) stmts.push(this.changeStmt(runId, doc, doc.content_hash ? "updated" : "added", doc.content_hash, hash, extra.title));
     await this.db.batch(stmts);
   }
 
@@ -279,7 +331,7 @@ export class Store {
       this.db
         .prepare("UPDATE documents SET status = 'indexed', attempts = 0, error = NULL, title = COALESCE(?, title) WHERE id = ?")
         .bind(title ?? null, doc.id),
-      this.db.prepare("DELETE FROM staged_text WHERE doc_id = ?").bind(doc.id),
+      ...this.unstage(doc.id),
     ]);
   }
 
@@ -288,13 +340,44 @@ export class Store {
     const stmts = [
       this.db.prepare("DELETE FROM chunks WHERE doc_id = ?").bind(doc.id),
       this.db.prepare("DELETE FROM document_text WHERE doc_id = ?").bind(doc.id),
-      this.db.prepare("DELETE FROM staged_text WHERE doc_id = ?").bind(doc.id),
+      ...this.unstage(doc.id),
       this.db
-        .prepare("UPDATE documents SET status = ?, error = ?, chunk_count = 0, content_hash = NULL WHERE id = ?")
+        .prepare("UPDATE documents SET status = ?, error = ?, chunk_count = 0, content_hash = NULL, force_reindex = 0 WHERE id = ?")
         .bind(status, error ?? null, doc.id),
     ];
-    if (doc.content_hash) stmts.push(this.changeStmt(runId, doc, "removed", doc.content_hash, null));
+    if (doc.content_hash && doc.source !== SECTION_SOURCE) stmts.push(this.changeStmt(runId, doc, "removed", doc.content_hash, null));
     await this.db.batch(stmts);
+  }
+
+  /** Admin: put one document back in the queue (e.g. a long PDF indexed truncated before sections existed). */
+  // A section has nothing to fetch: its text is staged when its parent is split. Requeuing one
+  // indexes it again from its staged text (still there if it never got indexed) or from the text
+  // it was indexed from (no request); a section with neither requeues its parent instead, whose
+  // re-split re-stages it (`requeued_as` says which happened). `status` stays the asked document's.
+  async requeue(idOrUrl: string): Promise<(DocRow & { requeued_as?: "section_text" | "parent"; section_id?: string; parent?: DocRow }) | null> {
+    const asked = await this.getDoc(idOrUrl);
+    if (!asked) return null;
+    const pend = (id: string) => this.db.prepare("UPDATE documents SET status = 'pending', attempts = 0, error = NULL, force_reindex = 1 WHERE id = ?").bind(id);
+    if (asked.source !== SECTION_SOURCE) {
+      await pend(asked.id).run();
+      return asked;
+    }
+    if (await this.db.prepare("SELECT 1 AS x FROM staged_text WHERE doc_id = ?").bind(asked.id).first()) {
+      await pend(asked.id).run();
+      return { ...asked, requeued_as: "section_text" };
+    }
+    if (await this.db.prepare("SELECT 1 AS x FROM document_text WHERE doc_id = ?").bind(asked.id).first()) {
+      await this.db.batch([
+        pend(asked.id),
+        ...this.unstage(asked.id),
+        this.db.prepare("INSERT INTO staged_text (doc_id, text) SELECT doc_id, text FROM document_text WHERE doc_id = ?").bind(asked.id),
+      ]);
+      return { ...asked, requeued_as: "section_text" };
+    }
+    const parent = asked.parent_id ? await this.getDoc(asked.parent_id) : null;
+    if (!parent) return null;
+    await pend(parent.id).run();
+    return { ...asked, requeued_as: "parent", section_id: asked.id, parent };
   }
 
   async markFailed(doc: DocRow, error: string, maxAttempts: number): Promise<void> {
@@ -323,6 +406,11 @@ export class Store {
       .bind(source)
       .all<{ id: string; source_id: string | null; url: string }>();
     return r.results;
+  }
+
+  /** Throws when the documents table can't be read, so an empty answer is never a hidden DB failure. */
+  async probeDocuments(): Promise<void> {
+    await this.db.prepare("SELECT 1 FROM documents LIMIT 1").first();
   }
 
   async docsByIds(ids: string[]): Promise<DocRow[]> {
@@ -403,7 +491,7 @@ export class Store {
   }
 
   async listUpdates(opts: { since: string; kinds: Kind[]; limit: number; offset: number }): Promise<{ rows: DocRow[]; total: number }> {
-    const where = `status = 'indexed' AND kind IN (SELECT value FROM json_each(?1))
+    const where = `status = 'indexed' AND source <> '${SECTION_SOURCE}' AND kind IN (SELECT value FROM json_each(?1))
       AND published_on IS NOT NULL
       AND (published_on >= ?2 OR (date_precision = 'month' AND substr(published_on, 1, 7) >= substr(?2, 1, 7)))`;
     const kinds = JSON.stringify(opts.kinds);

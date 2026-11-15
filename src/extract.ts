@@ -1,3 +1,4 @@
+import { DEFAULTS } from "./config";
 import { normalizeText } from "./text";
 
 const EMBED_MODEL = "@cf/baai/bge-m3";
@@ -11,20 +12,44 @@ export function isPdf(contentType: string, body: ArrayBuffer): boolean {
 
 /** PDF → text: Workers AI toMarkdown first, unpdf as fallback. */
 export async function pdfToText(ai: Ai, body: ArrayBuffer, name = "document.pdf"): Promise<string> {
+  return (await pdfExtract(ai, body, name)).text;
+}
+
+/**
+ * PDF → text, plus each page's start offset in that text when the extractor gives
+ * per-page text: unpdf does; toMarkdown returns one undivided document (pages: null).
+ */
+export async function pdfExtract(ai: Ai, body: ArrayBuffer, name = "document.pdf"): Promise<{ text: string; pages: number[] | null }> {
   try {
     const res: any = await (ai as any).toMarkdown({ name, blob: new Blob([body], { type: "application/pdf" }) });
     const one = Array.isArray(res) ? res[0] : res;
     if (one && one.format !== "error" && typeof one.data === "string") {
       const text = normalizeText(stripMarkdownNoise(one.data));
-      if (text.length > 30) return text;
+      if (text.length > 30) return { text, pages: null };
     }
   } catch (e) {
     console.error("toMarkdown failed, falling back to unpdf", e);
   }
+  if (body.byteLength > DEFAULTS.unpdfMaxBytes) {
+    // Would exceed the Worker's 128 MB and kill the whole run (see DEFAULTS.unpdfMaxBytes).
+    throw new Error(`toMarkdown failed and the PDF (${Math.round(body.byteLength / 1048576)} MB) is too large for in-Worker extraction`);
+  }
   const { extractText, getDocumentProxy } = await import("unpdf");
   const pdf = await getDocumentProxy(new Uint8Array(body.slice(0)));
   const { text } = await extractText(pdf, { mergePages: false });
-  return normalizeText((Array.isArray(text) ? text : [text]).join("\n\n"));
+  const raw = Array.isArray(text) ? text : [text];
+  // Same text as before (content hashes stay stable); page starts found in it afterwards.
+  const out = normalizeText(raw.join("\n\n"));
+  const pages: number[] = [];
+  let at = 0;
+  for (const p of raw) {
+    const head = normalizeText(p).slice(0, 40);
+    // From just past the previous page's start, so a running header repeated on every page still advances.
+    const i = head ? out.indexOf(head, pages.length ? at + 1 : 0) : -1;
+    if (i >= 0) at = i;
+    pages.push(at);
+  }
+  return { text: out, pages };
 }
 
 function stripMarkdownNoise(md: string): string {

@@ -1,0 +1,234 @@
+{
+  "about": "Evaluation tasks for the Laval MCP server (brief: mcp-best-practices.md section 6). Each verifier checks facts only, never formatting. Answers come from primary sources already in this repo; each task names its source. Tasks whose answer isn't verified yet carry a 'todo' verifier and are reported as unscored.",
+  "verifier_types": {
+    "regex": "pattern (JS regex, case-insensitive) must match the final answer text",
+    "laval_url": "the answer cites a URL matching pattern (default ^https://www\\.laval\\.ca/)",
+    "tool_called": "the agent called this MCP tool at least once (name)",
+    "tool_arg": "some call to tool had argument arg matching pattern",
+    "all": "every verifier in of passes",
+    "any": "at least one verifier in of passes",
+    "todo": "answer not verified from a primary source yet: the task runs but isn't scored"
+  },
+  "tasks": [
+    {
+      "id": "addr-district-cityhall",
+      "category": "address",
+      "question": "In which electoral district is 1 place du Souvenir in Laval?",
+      "expected_tools": ["laval_resolve_address or laval_get_councillor"],
+      "verifier": { "type": "all", "of": [{ "type": "regex", "pattern": "\\b12\\b" }, { "type": "regex", "pattern": "Souvenir.?Labelle" }] },
+      "source": "test/fixtures/opendata/districts-real.csv (Données Québec) and test/address.test.ts:128 (City Hall is in district 12 Souvenir-Labelle)"
+    },
+    {
+      "id": "addr-sector-cityhall",
+      "category": "address",
+      "question": "Dans quel secteur d'aménagement se trouve l'hôtel de ville, au 1, place du Souvenir?",
+      "expected_tools": ["laval_resolve_address"],
+      "verifier": { "type": "all", "of": [{ "type": "regex", "pattern": "\\b3\\b" }, { "type": "regex", "pattern": "Chomedey" }] },
+      "source": "test/fixtures/opendata/sectors-real.csv and test/address.test.ts:128 (sector 3 Chomedey)"
+    },
+    {
+      "id": "councillor-cityhall",
+      "category": "councillor",
+      "question": "Who is the city councillor for 1 place du Souvenir, Laval?",
+      "expected_tools": ["laval_get_councillor"],
+      "verifier": { "type": "regex", "pattern": "Sandra El.?Helou" },
+      "source": "test/fixtures/opendata/districts-real.csv row Souvenir-Labelle,12,Sandra El-Helou"
+    },
+    {
+      "id": "councillor-cityhall-contact",
+      "category": "multi-step",
+      "question": "I live at 1 place du Souvenir. What is my district, who is my councillor, and how do I email them?",
+      "expected_tools": ["laval_get_councillor"],
+      "verifier": {
+        "type": "all",
+        "of": [{ "type": "regex", "pattern": "Souvenir.?Labelle" }, { "type": "regex", "pattern": "El.?Helou" }, { "type": "regex", "pattern": "s\\.el-helou@laval\\.ca" }]
+      },
+      "source": "test/fixtures/opendata/districts-real.csv"
+    },
+    {
+      "id": "councillor-by-number-21",
+      "category": "councillor",
+      "question": "Qui est le conseiller ou la conseillère du district 21 à Laval?",
+      "expected_tools": ["laval_get_councillor (district=21)"],
+      "verifier": { "type": "all", "of": [{ "type": "regex", "pattern": "Novac" }, { "type": "tool_arg", "tool": "laval_get_councillor", "arg": "district", "pattern": "^(21|Sainte-Rose)$" }] },
+      "source": "test/fixtures/opendata/districts-real.csv row Sainte-Rose,21,Flavia Alexandra Novac"
+    },
+    {
+      "id": "councillor-by-name-marigot",
+      "category": "councillor",
+      "question": "What is the email address of the councillor for the Marigot district?",
+      "expected_tools": ["laval_get_councillor (district=\"Marigot\")"],
+      "verifier": { "type": "regex", "pattern": "c\\.macedo@laval\\.ca" },
+      "source": "test/fixtures/opendata/districts-real.csv row Marigot,5,Cecilia Macedo"
+    },
+    {
+      "id": "councillor-phone-12",
+      "category": "councillor",
+      "question": "What phone number is listed for the councillor of district 12 (Souvenir-Labelle)?",
+      "expected_tools": ["laval_get_councillor"],
+      "verifier": { "type": "regex", "pattern": "514[ .-]?702[ .-]?2225" },
+      "source": "test/fixtures/opendata/districts-real.csv row Souvenir-Labelle,12,...,514 702-2225"
+    },
+    {
+      "id": "councillor-unknown-district",
+      "category": "councillor",
+      "question": "Who is the councillor for the Atlantide district in Laval?",
+      "expected_tools": ["laval_get_councillor (expect status not_found and a list of districts)"],
+      "verifier": {
+        "type": "all",
+        "of": [
+          { "type": "tool_called", "tool": "laval_get_councillor" },
+          { "type": "regex", "pattern": "(no|not|aucun|pas|n'existe|doesn't|does not|isn't)[^.]{0,80}(district|Atlantide)|(district|Atlantide)[^.]{0,80}(not found|introuvable|n'existe pas|doesn't exist|does not exist)" }
+        ]
+      },
+      "source": "No Atlantide district in test/fixtures/opendata/districts-real.csv (22 districts listed)"
+    },
+    {
+      "id": "addr-provenance",
+      "category": "address",
+      "question": "Where does the district information for 1 place du Souvenir come from, and under what licence?",
+      "expected_tools": ["laval_resolve_address"],
+      "verifier": { "type": "all", "of": [{ "type": "regex", "pattern": "Donn[ée]es Qu[ée]bec" }, { "type": "regex", "pattern": "CC.?BY" }] },
+      "source": "src/config.ts OPENDATA_LICENCE and the source fields of the address tools"
+    },
+    {
+      "id": "zoning-cityhall",
+      "category": "zoning",
+      "question": "What zone is 1 place du Souvenir in under the Code de l'urbanisme?",
+      "expected_tools": ["laval_get_zoning"],
+      "verifier": { "type": "todo", "note": "TODO: verify the real zone code and type de milieu at City Hall from the cdu-type-milieux dataset before scoring. Check at least that laval_get_zoning is called.", "fallback": { "type": "tool_called", "tool": "laval_get_zoning" } },
+      "source": "TODO: verify"
+    },
+    {
+      "id": "zoning-rules-multistep",
+      "category": "multi-step",
+      "question": "Je veux construire un garage au 1, place du Souvenir. Quelle est la zone, et quel règlement dois-je lire?",
+      "expected_tools": ["laval_get_zoning", "laval_get_document or laval_search_documents (kinds by_law)"],
+      "verifier": { "type": "todo", "note": "TODO: verify the zone code and the Code de l'urbanisme section that applies. Expect a cited laval.ca by-law URL.", "fallback": { "type": "all", "of": [{ "type": "tool_called", "tool": "laval_get_zoning" }, { "type": "laval_url" }] } },
+      "source": "TODO: verify"
+    },
+    {
+      "id": "bylaw-cdu-section",
+      "category": "by-law",
+      "question": "Dans le Code de l'urbanisme de Laval, quelle section traite des types de milieux?",
+      "expected_tools": ["laval_search_documents (kinds by_law)", "laval_get_document"],
+      "verifier": { "type": "todo", "note": "TODO: verify the section title and URL once the Code de l'urbanisme is indexed and split into sections.", "fallback": { "type": "laval_url" } },
+      "source": "TODO: verify"
+    },
+    {
+      "id": "bylaw-cdu-pools",
+      "category": "by-law",
+      "question": "What does Laval's Code de l'urbanisme say about the minimum distance between a residential swimming pool and the lot line?",
+      "expected_tools": ["laval_search_documents (kinds by_law)", "laval_get_document"],
+      "verifier": { "type": "todo", "note": "TODO: verify the distance and article number from the Code de l'urbanisme text.", "fallback": { "type": "laval_url" } },
+      "source": "TODO: verify"
+    },
+    {
+      "id": "bylaw-l13022",
+      "category": "by-law",
+      "question": "Find Règlement L-13022 on the City of Laval website and give its link.",
+      "expected_tools": ["laval_search_documents"],
+      "verifier": { "type": "laval_url", "pattern": "^https://www\\.laval\\.ca/reglements-permis/index-reglements/reglement-l-13022/?$" },
+      "source": "test/fixtures/live/wp-regulation-10331-full.json (link field, captured from laval.ca)"
+    },
+    {
+      "id": "bylaw-l13278-loan",
+      "category": "by-law",
+      "question": "How much does by-law L-13278 borrow, and for what work?",
+      "expected_tools": ["laval_search_documents", "laval_get_document"],
+      "verifier": { "type": "all", "of": [{ "type": "regex", "pattern": "740[  ,.]?300" }, { "type": "regex", "pattern": "Phare" }] },
+      "source": "test/fixtures/live/notices-page1-live.html, notice 'Règlements – Adoption et entrée en vigueur' dated 2026-11-09"
+    },
+    {
+      "id": "bylaw-l13287-loan",
+      "category": "by-law",
+      "question": "Quel est le montant de l'emprunt prévu au règlement L-13287 sur la signalisation dynamique du stationnement?",
+      "expected_tools": ["laval_search_documents", "laval_get_document"],
+      "verifier": { "type": "regex", "pattern": "47[  ,.]?381[  ,.]?500" },
+      "source": "test/fixtures/live/notices-page1-live.html, notice dated 2026-11-09"
+    },
+    {
+      "id": "council-exec-meeting",
+      "category": "council",
+      "question": "When is the public meeting of Laval's executive committee whose agenda was published in November 2026?",
+      "expected_tools": ["laval_search_documents or laval_list_updates (kinds council_document)", "laval_get_document"],
+      "verifier": { "type": "all", "of": [{ "type": "regex", "pattern": "18" }, { "type": "regex", "pattern": "nov" }, { "type": "regex", "pattern": "9\\s?(h|:00|a\\.?m)" }] },
+      "source": "test/fixtures/live/agenda-142801.pdf, title 'Ordre du jour de la séance publique du Comité exécutif du mercredi 18 novembre 2026 à 9 h 00' (test/live-fixtures.test.ts)"
+    },
+    {
+      "id": "council-decisions-recent",
+      "category": "council",
+      "question": "Qu'a décidé le conseil municipal de Laval lors de sa dernière séance?",
+      "expected_tools": ["laval_list_updates (kinds council_document)", "laval_get_document"],
+      "verifier": { "type": "todo", "note": "TODO: verify the date and decisions of the last council meeting from its minutes.", "fallback": { "type": "all", "of": [{ "type": "tool_called", "tool": "laval_list_updates" }, { "type": "laval_url" }] } },
+      "source": "TODO: verify"
+    },
+    {
+      "id": "new-notices",
+      "category": "what's new",
+      "question": "What public notices has Laval published recently?",
+      "expected_tools": ["laval_list_updates (kinds public_notice)"],
+      "verifier": { "type": "all", "of": [{ "type": "tool_called", "tool": "laval_list_updates" }, { "type": "laval_url" }] },
+      "source": "Behaviour check: any recent notice, cited with a laval.ca URL"
+    },
+    {
+      "id": "new-derogation-armand-frappier",
+      "category": "what's new",
+      "question": "Is there a minor variance (dérogation mineure) notice for 480 boulevard Armand-Frappier? When was it published?",
+      "expected_tools": ["laval_search_documents or laval_list_updates"],
+      "verifier": { "type": "all", "of": [{ "type": "regex", "pattern": "2026-11-02|2 nov(ember|embre)? 2026|november 2,? 2026" }, { "type": "laval_url" }] },
+      "source": "test/fixtures/live/notices-page1-live.html, 'Dérogation mineure' dated 2026-11-02 listing 480, boulevard Armand-Frappier"
+    },
+    {
+      "id": "new-ppcmoi-desrochers",
+      "category": "what's new",
+      "question": "Un PPCMOI est-il entré en vigueur pour le 22, rue Desrochers? À quelle date l'avis a-t-il été publié?",
+      "expected_tools": ["laval_search_documents"],
+      "verifier": { "type": "regex", "pattern": "2026-10-19|19 oct(obre|ober)? 2026|october 19,? 2026" },
+      "source": "test/fixtures/live/notices-page2.html, 'PPCMOI – Entrée en vigueur' dated 2026-10-19"
+    },
+    {
+      "id": "new-tenders-synthetic-turf",
+      "category": "what's new",
+      "question": "Which open tender (procédure ouverte) concerns the maintenance of synthetic fields, and what is its number?",
+      "expected_tools": ["laval_search_documents or laval_list_updates"],
+      "verifier": { "type": "regex", "pattern": "DOS-?3868" },
+      "source": "test/fixtures/live/notices-page1-live.html, 'Procédures ouvertes' dated 2026-11-09"
+    },
+    {
+      "id": "new-tax-sale",
+      "category": "what's new",
+      "question": "Has Laval published a notice about the 2026 sale of buildings for unpaid taxes (vente pour taxes)?",
+      "expected_tools": ["laval_search_documents"],
+      "verifier": { "type": "all", "of": [{ "type": "regex", "pattern": "2026-10-(19|26)|(19|26) oct(obre|ober)? 2026|october (19|26),? 2026" }, { "type": "laval_url" }] },
+      "source": "test/fixtures/live/notices-page1-live.html (2026-10-26) and notices-page2.html (2026-10-19), 'Vente pour taxes – 2026'"
+    },
+    {
+      "id": "roadwork-cityhall",
+      "category": "roadwork",
+      "question": "Is there any roadwork within 500 m of 1 place du Souvenir right now?",
+      "expected_tools": ["laval_get_roadwork"],
+      "verifier": { "type": "todo", "note": "TODO: verify against the entraves dataset on the day of the run; the answer changes daily.", "fallback": { "type": "tool_called", "tool": "laval_get_roadwork" } },
+      "source": "TODO: verify"
+    },
+    {
+      "id": "permits-cityhall",
+      "category": "permits",
+      "question": "Quels permis de construction ont été délivrés près du 1, place du Souvenir depuis 2025?",
+      "expected_tools": ["laval_list_permits_near (since 2025-01-01)"],
+      "verifier": { "type": "todo", "note": "TODO: verify the permit list from the permis-de-construction dataset.", "fallback": { "type": "tool_arg", "tool": "laval_list_permits_near", "arg": "since", "pattern": "^2025-" } },
+      "source": "TODO: verify"
+    },
+    {
+      "id": "multistep-cityhall-overview",
+      "category": "multi-step",
+      "question": "For 1 place du Souvenir: give the district number, the councillor's name and the planning sector.",
+      "expected_tools": ["laval_resolve_address"],
+      "verifier": {
+        "type": "all",
+        "of": [{ "type": "regex", "pattern": "\\b12\\b" }, { "type": "regex", "pattern": "El.?Helou" }, { "type": "regex", "pattern": "Chomedey" }]
+      },
+      "source": "test/fixtures/opendata/districts-real.csv, sectors-real.csv, test/address.test.ts:128"
+    }
+  ]
+}
