@@ -348,7 +348,10 @@ describe("WordPress listing pages that fail with 5xx (live: pages page 5 → 502
       if (type !== "pages") return false;
       perPages.push(per);
       const ids = slice.map((s) => s.id);
-      return ids.includes(poison) || (ids.includes(heavy) && per > 5);
+      if (ids.includes(poison)) return true;
+      // The real site answered 502 first and then timed out on the same page.
+      if (ids.includes(heavy) && per > 5) return per === 100 ? "timeout" : true;
+      return false;
     };
     const r = await runCrawl(env, { trigger: "admin", fetcher: site, maxIndex: 0 });
     expect(r.discovered.pages.done).toBe(true);

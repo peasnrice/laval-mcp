@@ -157,7 +157,7 @@ export class FakeSite implements Fetcher {
   noticesHtml = fixtureText("notices-page1.html");
   blockNext = false;
   /** Return HTTP 502 for a WordPress listing page when this says so (heavy pages on the real site). */
-  failListing?: (type: string, perPage: number, slice: FakeWpItem[]) => boolean;
+  failListing?: (type: string, perPage: number, slice: FakeWpItem[]) => boolean | "timeout";
   budget = Infinity;
   pdf = fixture("registry-142802.pdf");
   pageHtml = fixtureText("press-release-page.html");
@@ -202,7 +202,12 @@ export class FakeSite implements Fetcher {
       const page = Number(u.searchParams.get("page") || 1);
       const slice = items.slice((page - 1) * per, page * per);
       if (page > 1 && !slice.length) return ok(JSON.stringify({ code: "rest_post_invalid_page_number" }), "application/json", 400);
-      if (this.failListing?.(wp[1], per, slice)) return ok("<html>502 Bad Gateway</html>", "text/html", 502);
+      const fail = this.failListing?.(wp[1], per, slice);
+      if (fail === "timeout") {
+        const { BlockedError } = await import("../src/fetcher");
+        throw new BlockedError("unreachable (timeout)", url);
+      }
+      if (fail) return ok("<html>502 Bad Gateway</html>", "text/html", 502);
       const fields = u.searchParams.get("_fields");
       const out = fields === "id" ? slice.map((i) => ({ id: i.id })) : slice;
       return ok(JSON.stringify(out), "application/json");

@@ -1,7 +1,7 @@
 import { DEFAULTS, EXCLUDED_PATH_PREFIXES, SITE_ORIGIN, WP_SOURCES, noticesPageUrl, type WpSource } from "./config";
 import { num, type Env } from "./env";
 import { embed, isPdf, pdfToText } from "./extract";
-import { BlockedError, BudgetExhausted, PoliteFetcher, asText, type Fetcher } from "./fetcher";
+import { BlockedError, BudgetExhausted, PoliteFetcher, asText, type FetchResult, type Fetcher } from "./fetcher";
 import { parseNoticesPage, registryCode, registryCodeOf, titleFromMinutes, parseWpList, robotsDisallows, wpListUrl, type WpItem } from "./parse";
 import { Store, type Discovered, type DocRow } from "./store";
 import { capText, chunkText, docId, hasBody, htmlToText, mainHtml, pdfLinks, sha256Hex } from "./text";
@@ -222,7 +222,15 @@ async function discoverWp(env: Env, store: Store, fetcher: Fetcher, src: WpSourc
       page: pass.page,
       _fields: "id,date,modified,link,title,content",
     });
-    const res = await fetcher.get(url);
+    let res: FetchResult;
+    try {
+      res = await fetcher.get(url);
+    } catch (e) {
+      // A listing that times out is too heavy too (live: pages page 5 → 502, then a 60 s
+      // timeout); shrink it like a 5xx instead of backing off the whole crawl.
+      if (!(e instanceof BlockedError && e.reason.startsWith("unreachable (timeout)"))) throw e;
+      res = { url, status: 504, contentType: "", body: new ArrayBuffer(0) };
+    }
     // WordPress answers 400 rest_post_invalid_page_number past the last page.
     if (res.status === 400 && /invalid_page_number/.test(asText(res))) break;
     if (res.status >= 500) {
