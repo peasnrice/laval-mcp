@@ -38,7 +38,7 @@ interface WpCursor {
   /** Last fully processed `modified` (site-local ISO). */
   cursor: string;
   /** Mid-pass state: the cursor this pass started from + next page + max seen. */
-  pass?: { from: string; page: number; maxSeen: string };
+  pass?: { from: string; page: number; maxSeen: string; perPage?: number };
 }
 
 const excluded = (url: string) => {
@@ -213,19 +213,35 @@ async function discoverWp(env: Env, store: Store, fetcher: Fetcher, src: WpSourc
   }
   const pass = state.pass;
   while (true) {
+    const perPage = pass.perPage ?? DEFAULTS.wpPerPage;
     const url = wpListUrl(src.type, {
       modified_after: pass.from,
       orderby: "modified",
       order: "asc",
-      per_page: DEFAULTS.wpPerPage,
+      per_page: perPage,
       page: pass.page,
       _fields: "id,date,modified,link,title,content",
     });
     const res = await fetcher.get(url);
     // WordPress answers 400 rest_post_invalid_page_number past the last page.
     if (res.status === 400 && /invalid_page_number/.test(asText(res))) break;
+    if (res.status >= 500) {
+      // Seen live: `pages` page 5 at per_page=100 → HTTP 502 every time (too heavy for the
+      // site). Retry that stretch in smaller pages; skip a single item that still fails.
+      const smaller = PAGE_SIZES.find((n) => n < perPage);
+      if (smaller) {
+        pass.page = (pass.page - 1) * (perPage / smaller) + 1;
+        pass.perPage = smaller;
+      } else {
+        report.errors.push(`WP ${src.type}: skipped item #${pass.page} of this pass (HTTP ${res.status} even alone)`);
+        pass.page++;
+      }
+      await store.setJson(key, state);
+      continue;
+    }
     if (res.status !== 200) throw new Error(`WP ${src.type} page ${pass.page}: HTTP ${res.status}`);
-    const items = parseWpList(asText(res)).filter((it) => !excluded(it.link));
+    const listed = parseWpList(asText(res));
+    const items = listed.filter((it) => !excluded(it.link));
     stats.seen += items.length;
     const docs: Discovered[] = [];
     const attachments: Discovered[] = [];
@@ -243,9 +259,15 @@ async function discoverWp(env: Env, store: Store, fetcher: Fetcher, src: WpSourc
     // fetched as pages and reconciled in indexOne instead.
     const withBody = docs.filter((d) => d.staged_text).map((d) => d.id);
     report.dead += await dropOrphans(env, store, withBody, new Set(attachments.map((a) => a.id)), runId);
-    await store.setJson(key, state); // resume here if the run stops
-    if (items.length < DEFAULTS.wpPerPage) break;
+    if (listed.length < perPage) break;
     pass.page++;
+    // Back to full pages once past the stretch that needed small ones.
+    const offset = (pass.page - 1) * perPage;
+    if (perPage < DEFAULTS.wpPerPage && offset % DEFAULTS.wpPerPage === 0) {
+      pass.page = offset / DEFAULTS.wpPerPage + 1;
+      delete pass.perPage;
+    }
+    await store.setJson(key, state); // resume at the next page if the run stops
   }
   await store.setJson(key, { cursor: pass.maxSeen } satisfies WpCursor);
   stats.done = true;
@@ -475,6 +497,9 @@ async function dead(env: Env, store: Store, doc: DocRow, status: "gone" | "empty
   for (let i = 0; i < ids.length; i += 500) await env.VECTORIZE.deleteByIds(ids.slice(i, i + 500));
   await store.markDead(doc, status, runId, error);
 }
+
+/** Page sizes tried in turn when a WordPress listing page fails with a 5xx (each divides the previous). */
+const PAGE_SIZES = [100, 20, 5, 1];
 
 function shiftIso(localIso: string, ms: number): string {
   const t = Date.parse(`${localIso}Z`);

@@ -332,3 +332,50 @@ describe("D1 load (live failure 2026-11-15: 'D1 DB is overloaded')", () => {
     expect(next.skipped).toBeUndefined();
   });
 });
+
+describe("WordPress listing pages that fail with 5xx (live: pages page 5 → 502)", () => {
+  it("retries that stretch in smaller pages, skips one item that fails alone, then returns to 100", async () => {
+    const { env } = makeEnv();
+    const site = new FakeSite();
+    site.wp["pages"] = Array.from({ length: 260 }, (_, i) => ({
+      id: 9300 + i, link: `https://www.laval.ca/p-${i}/`, title: { rendered: `Page ${i}` },
+      date: "2026-10-01T10:00:00", modified: `2026-10-01T10:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}`,
+      content: { rendered: `<p>Contenu de la page numéro ${i} sur les services municipaux de Laval.</p>` },
+    }));
+    const heavy = 9300 + 130, poison = 9300 + 131;
+    const perPages: number[] = [];
+    site.failListing = (type, per, slice) => {
+      if (type !== "pages") return false;
+      perPages.push(per);
+      const ids = slice.map((s) => s.id);
+      return ids.includes(poison) || (ids.includes(heavy) && per > 5);
+    };
+    const r = await runCrawl(env, { trigger: "admin", fetcher: site, maxIndex: 0 });
+    expect(r.discovered.pages.done).toBe(true);
+    expect(r.errors).toEqual([expect.stringMatching(/skipped item #132/)]);
+    const store = new Store(env.DB);
+    expect(await store.getDoc("https://www.laval.ca/p-130/")).toBeTruthy(); // heavy, fetched at per_page 5
+    expect(await store.getDoc("https://www.laval.ca/p-131/")).toBeNull(); // poison, skipped
+    expect(await store.getDoc("https://www.laval.ca/p-259/")).toBeTruthy();
+    expect(perPages).toContain(1);
+    expect(perPages.at(-1)).toBe(100); // back to full pages afterwards
+  });
+
+  it("resumes at the next page, not the last finished one", async () => {
+    const { env } = makeEnv();
+    const site = new FakeSite();
+    site.wp["pages"] = Array.from({ length: 250 }, (_, i) => ({
+      id: 9600 + i, link: `https://www.laval.ca/q-${i}/`, title: { rendered: `Q ${i}` },
+      date: "2026-10-01T10:00:00", modified: `2026-10-02T10:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}`,
+      content: { rendered: `<p>Texte de la page ${i} pour les citoyens de Laval, assez long.</p>` },
+    }));
+    site.budget = 5; // 3 small WP sources + pages page 1 + page 2, then the budget runs out
+    await runCrawl(env, { trigger: "admin", fetcher: site, maxIndex: 0 });
+    const saved = await new Store(env.DB).getJson<any>("wp_cursor:pages");
+    expect(saved.pass.page).toBe(3);
+    site.budget = Infinity;
+    site.log = [];
+    await runCrawl(env, { trigger: "admin", fetcher: site, maxIndex: 0 });
+    expect(site.log.find((u) => u.includes("/wp/v2/pages"))).toMatch(/[?&]page=3(&|$)/);
+  });
+});
