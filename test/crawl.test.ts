@@ -3,10 +3,11 @@ import { runCrawl } from "../src/crawler";
 import { Store } from "../src/store";
 import { FakeSite, fixtureText, makeEnv } from "./helpers";
 
-beforeEach(() => {
-  // robots.txt is fetched directly (it is not behind the bot check).
-  vi.stubGlobal("fetch", async () => new Response(fixtureText("robots.txt")));
-});
+/** Nothing may contact laval.ca except through the fetcher (Bright Data in production). */
+const noDirectFetch = async (input: unknown) => {
+  throw new Error(`direct fetch attempted: ${String(input)}`);
+};
+beforeEach(() => vi.stubGlobal("fetch", noDirectFetch));
 afterEach(() => vi.unstubAllGlobals());
 
 async function fullCrawl(env: any, site: FakeSite) {
@@ -134,7 +135,7 @@ describe("crawler", () => {
 
 describe("council documents", () => {
   it("titles coded minutes from the document itself", async () => {
-    vi.stubGlobal("fetch", async () => new Response(fixtureText("robots.txt")));
+    vi.stubGlobal("fetch", noDirectFetch);
     const { env } = makeEnv();
     await fullCrawl(env, new FakeSite());
     const doc = (await new Store(env.DB).getDoc("https://www.laval.ca/documents/142802/"))!;
@@ -146,7 +147,7 @@ describe("council documents", () => {
 
 describe("size limits", () => {
   it("keeps stored text under D1's row limit and splits big discovery batches", async () => {
-    vi.stubGlobal("fetch", async () => new Response(fixtureText("robots.txt")));
+    vi.stubGlobal("fetch", noDirectFetch);
     const { env } = makeEnv();
     const site = new FakeSite();
     const huge = "<p>" + "Règlement sur le stationnement. ".repeat(60_000) + "</p>"; // ~1.9 MB
@@ -372,7 +373,7 @@ describe("WordPress listing pages that fail with 5xx (live: pages page 5 → 502
       date: "2026-10-01T10:00:00", modified: `2026-10-02T10:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}`,
       content: { rendered: `<p>Texte de la page ${i} pour les citoyens de Laval, assez long.</p>` },
     }));
-    site.budget = 5; // 3 small WP sources + pages page 1 + page 2, then the budget runs out
+    site.budget = 6; // robots.txt + 3 small WP sources + pages page 1 + page 2, then the budget runs out
     await runCrawl(env, { trigger: "admin", fetcher: site, maxIndex: 0 });
     const saved = await new Store(env.DB).getJson<any>("wp_cursor:pages");
     expect(saved.pass.page).toBe(3);

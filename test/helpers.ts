@@ -191,6 +191,7 @@ export class FakeSite implements Fetcher {
       const { BlockedError } = await import("../src/fetcher");
       throw new BlockedError("bot check", url);
     }
+    if (u.pathname === "/robots.txt") return ok(fixtureText("robots.txt"), "text/plain");
     const wp = /^\/wp-json\/wp\/v2\/([a-z-]+)$/.exec(u.pathname);
     if (wp) {
       let items = [...(this.wp[wp[1]] ?? [])];

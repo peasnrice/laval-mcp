@@ -104,7 +104,7 @@ export async function runCrawl(env: Env, opts: CrawlOptions): Promise<CrawlRepor
   const fetcher = opts.fetcher ? new RunBudget(opts.fetcher, budget) : new PoliteFetcher(env, budget);
   try {
     if (!opts.indexOnly) {
-      await checkRobots(store);
+      await checkRobots(store, fetcher);
       for (const src of WP_SOURCES) await discoverWp(env, store, fetcher, src, report, runId);
       await discoverNotices(store, fetcher, report);
       const sweepDays = num(env.SWEEP_DAYS, DEFAULTS.sweepDays);
@@ -159,14 +159,17 @@ class RunBudget implements Fetcher {
   }
 }
 
-async function checkRobots(store: Store) {
-  // robots.txt is not behind the bot check; fetch it directly once a day.
+async function checkRobots(store: Store, fetcher: Fetcher) {
+  // Once a day, through the same fetcher as everything else (Bright Data unless
+  // FETCH_MODE=direct): nothing in this code contacts laval.ca on its own.
   const cached = await store.getJson<{ at: number; disallow: string[] }>("robots");
   if (cached && Date.now() - cached.at < 86_400_000) return;
   try {
-    const r = await fetch(`${SITE_ORIGIN}/robots.txt`, { signal: AbortSignal.timeout(15_000) });
-    if (r.ok) await store.setJson("robots", { at: Date.now(), disallow: robotsDisallows(await r.text()) });
-  } catch {}
+    const r = await fetcher.get(`${SITE_ORIGIN}/robots.txt`);
+    if (r.status === 200) await store.setJson("robots", { at: Date.now(), disallow: robotsDisallows(asText(r)) });
+  } catch (e) {
+    if (e instanceof BlockedError || e instanceof BudgetExhausted) throw e;
+  }
 }
 
 async function robotsAllowed(store: Store, url: string) {

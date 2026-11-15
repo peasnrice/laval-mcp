@@ -8,7 +8,7 @@ const ORIGIN = "https://laval-mcp.example.workers.dev";
 let env: any;
 
 beforeAll(async () => {
-  vi.stubGlobal("fetch", async () => new Response(fixtureText("robots.txt")));
+  vi.stubGlobal("fetch", async (input: unknown) => { throw new Error(`direct fetch attempted: ${String(input)}`); });
   env = makeEnv().env;
   const site = new FakeSite();
   for (let i = 0; i < 5; i++) {
