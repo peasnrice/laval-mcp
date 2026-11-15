@@ -220,7 +220,7 @@ for (const era of ["legacy", "modern"] as const) {
   });
 
   describe(`spec: prompts (${era})`, () => {
-    it("lists exactly the four prompts with the specified arguments", async () => {
+    it("lists exactly the five prompts with the specified arguments", async () => {
       const c = await connect(main, era);
       const { prompts } = await c.listPrompts();
       const args = Object.fromEntries(prompts.map((p) => [p.name, Object.fromEntries((p.arguments ?? []).map((a) => [a.name, !!a.required]))]));
@@ -229,6 +229,7 @@ for (const era of ["legacy", "modern"] as const) {
         laval_find_bylaw: { subject: true },
         laval_council_decisions: { subject: false, since: false },
         laval_explain_document: { id_or_url: true },
+        laval_newcomer_guide: { address_or_area: true },
       });
       await c.close();
     });
@@ -335,10 +336,10 @@ for (const era of ["legacy", "modern"] as const) {
   });
 
   describe(`spec: tools (${era})`, () => {
-    it("three read-only tools, unchanged", async () => {
+    it("read-only tools, unchanged, in order", async () => {
       const c = await connect(main, era);
       const { tools } = await c.listTools();
-      expect(tools.map((t) => t.name)).toEqual(["laval_search_documents", "laval_list_updates", "laval_get_document", "laval_resolve_address", "laval_get_councillor", "laval_get_zoning", "laval_get_roadwork", "laval_list_permits_near"]);
+      expect(tools.map((t) => t.name)).toEqual(["laval_search_documents", "laval_list_updates", "laval_get_document", "laval_resolve_address", "laval_get_councillor", "laval_get_zoning", "laval_get_roadwork", "laval_list_permits_near", "laval_neighbourhood_guide"]);
       for (const t of tools) expect(t.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
       await c.close();
     });

@@ -218,7 +218,11 @@ describe("field vocabulary across all tools (every field name)", () => {
 
   it("permit_address appears only in list_permits_near results, and `address` is always the address object", () => {
     expect(vocab.get("permit_address")!.map((o) => `${o.tool}${o.path}`)).toEqual(["laval_list_permits_near.results[].permit_address"]);
-    for (const o of vocab.get("address")!) expect(o, `${o.tool}${o.path}`).toMatchObject({ base: "object", nullable: true, path: ".address" });
+    // Top level everywhere, except the neighbourhood guide, where the address sits inside `place` (spec: place.address | null).
+    for (const o of vocab.get("address")!) {
+      expect(o, `${o.tool}${o.path}`).toMatchObject({ base: "object", nullable: true });
+      expect(o.path, o.tool).toBe(o.tool === "laval_neighbourhood_guide" ? ".place.address" : ".address");
+    }
   });
 });
 

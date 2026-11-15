@@ -1,9 +1,25 @@
 import { McpServer, ProtocolError, ProtocolErrorCode, ResourceNotFoundError, ResourceTemplate, completable } from "@modelcontextprotocol/server";
 import * as z from "zod/v4";
 import { addressLabel, placeKey, resolveAddress, type Resolved } from "./address";
-import { CITY_CONTACT_URL, CITY_NAME, CITY_PHONE, DATASETS, KINDS, KIND_LABELS, OPENDATA, OPENDATA_LICENCE, SITE_ORIGIN, TOOL_PREFIX, datasetPageUrl, type DatasetId, type Kind } from "./config";
+import { CITY_CONTACT_URL, CITY_NAME, CITY_PHONE, DATASETS, GUIDE_LINKS_KEY, GUIDE_LINKS_TTL_MS, KINDS, KIND_LABELS, OPENDATA, OPENDATA_LICENCE, SITE_ORIGIN, TOOL_PREFIX, datasetPageUrl, type DatasetId, type Kind } from "./config";
 import { logErrorName, type Env } from "./env";
-import { OdStore, type AddressRow, type DatasetState, type PolygonHit } from "./odstore";
+import { distanceToGeometry, lengthWithinRadius, parseWkt, pointInGeometry, type Geometry, type Pt } from "./geo";
+import { OdStore, type AddressRow, type BikePathRow, type DatasetState, type PolygonHit, type SiteFacility, type SiteRow } from "./odstore";
+import {
+  CATEGORY_IDS,
+  CATEGORY_LABELS,
+  areaInput,
+  areaLabel,
+  bookable as bookingNeeded,
+  facilityLabels,
+  matchArea,
+  mentions,
+  sectorExVilles,
+  siteAddressLabel,
+  siteCategories,
+  type AreaOption,
+  type CategoryId,
+} from "./neighbourhood";
 import { hybridSearch } from "./search";
 import { Store, type DocRow } from "./store";
 import { cutAtParagraph, snippet } from "./text";
@@ -18,6 +34,7 @@ export const INSTRUCTIONS = `Unofficial assistant for information published by t
 - Each document can also be read as the resource laval://document/{id} (same id as in tool results).
 - Always say how recent a document is (its date). Older documents may be out of date.
 - For a street address in ${CITY_NAME} (its district and councillor, zoning, nearby roadwork or building permits), use ${TOOL_PREFIX}_resolve_address, ${TOOL_PREFIX}_get_councillor, ${TOOL_PREFIX}_get_zoning, ${TOOL_PREFIX}_get_roadwork or ${TOOL_PREFIX}_list_permits_near. They use the City's open data on Données Québec (CC-BY 4.0): give the source line and data date they return, and if several addresses match, ask which one.
+- For a guide to a neighbourhood (an address, an ex-ville such as Chomedey, a district or a planning sector) for newcomers or residents, use ${TOOL_PREFIX}_neighbourhood_guide. Its leisure-site list is from 2021: say it may be out of date.
 - Every tool returns structured content with the same fields each time. A null field means the value is unknown or does not apply. A lookup that finds nothing is a normal result with status "not_found" and a message on what to try next, not an error.
 - This is not legal advice. For anything official or binding, tell people to check with the City: ${CITY_PHONE}, ${CITY_CONTACT_URL}. Emergencies: 9-1-1.`;
 
@@ -280,6 +297,90 @@ export const OUTPUT_SCHEMAS = {
     ...Paging,
     truncated: z.boolean().describe("True when the radius held more permits than could be read"),
     coverage: Str("Share of permits that could be placed by address; null when unknown"),
+  }),
+  [`${TOOL_PREFIX}_neighbourhood_guide`]: z.object({
+    status: StatusEnum.describe('"found", "ambiguous" (several addresses or areas match: ask which one, see candidates) or "not_found"'),
+    message: Message,
+    place: z
+      .object({
+        kind: z.enum(["address", "ex_ville", "district", "sector"]).describe("What the guide is for"),
+        label: z.string().describe("The address, ex-ville, district or sector, as published"),
+        address: AddressSchema.nullable().describe("The address used; null in area mode"),
+        ex_ville: Str("Ex-ville (former town, a neighbourhood today); null for a district or sector"),
+        district: DistrictSchema.nullable().describe("Electoral district; null when unknown or for an ex-ville or sector"),
+        planning_sector: DistrictSchema.nullable().describe("Planning sector; null when unknown or for a district"),
+        name_match: z.enum(["exact", "approximate"]).nullable().describe('For an area: "exact", or "approximate" when the name was read loosely (see notes); null for an address'),
+      })
+      .nullable()
+      .describe("The place the guide is for; null when not found or ambiguous"),
+    match: MatchEnum,
+    notes: z.array(z.string()).describe("How the address or area name was read"),
+    candidates: z
+      .array(
+        z.object({
+          kind: z.enum(["address", "ex_ville", "district", "sector"]),
+          label: z.string(),
+          input: z.string().describe("Value to pass back as address or area to pick this one"),
+        }),
+      )
+      .describe("When status is ambiguous: what matches. For an area found under one meaning, the other places with the same name"),
+    suggestions: z.array(z.string()).describe("When status is not_found: names to try"),
+    radius_m: z.number().int().describe("Search radius around the address in metres; not used for an area"),
+    representation: z
+      .object({ district: DistrictSchema, councillor: Str("Councillor's name"), phone: Str("Councillor's phone"), email: Str("Councillor's email") })
+      .nullable()
+      .describe("City councillor for the address or district; null for an ex-ville or sector (several districts), or when unknown"),
+    places: z
+      .array(
+        z.object({
+          category: z.enum(CATEGORY_IDS),
+          label: z.string(),
+          count: z.number().int().describe("Sites in this category within the radius or area (may be more than the items listed)"),
+          items: z
+            .array(
+              z.object({
+                name: z.string().describe("Site name as published"),
+                type: Str("Site type (Parc, Centre communautaire, Aréna, École...)"),
+                facilities: z.array(z.string()).describe("Facility types at the site for this category"),
+                address_label: Str("Address of the site; null when the data gives none"),
+                civic: Num("Civic number; null when not given"),
+                street: Str("Street; null when not given"),
+                phone: Str("Leisure phone number listed for the site's sector; null when not given"),
+                distance_m: Num("Distance from the address in metres; null in area mode or when the site couldn't be placed"),
+                bookable: z.boolean().nullable().describe("false when at least one of the facilities can be used without booking, true when they all need a booking, null when the data doesn't say"),
+                location_match: z.enum(["exact", "nearest_civic"]).nullable().describe('How the site was placed: "exact" address, "nearest_civic" (nearest number on its street), or null when it couldn\'t be placed'),
+              }),
+            )
+            .describe("Nearest first with an address, by name for an area; at most 10"),
+        }),
+      )
+      .describe("One entry per category asked for (all by default), from the leisure-site data"),
+    bike_paths: z
+      .object({
+        nearest_distance_m: Num("Distance to the nearest cycling or walking path in metres; null when none within 3 km or the radius"),
+        length_km_within_radius: Num("Length of paths within the radius, in km"),
+        types: z.array(z.string()).describe("Path types within the radius (Bande cyclable, Piste cyclable...), longest first"),
+      })
+      .nullable()
+      .describe("Cycling and walking paths near the address; null in area mode or when the data isn't loaded"),
+    roadwork: z
+      .object({
+        count_within_radius: z.number().int().describe("Current and planned road obstructions within the radius"),
+        next_ending: Str("Soonest end date among them (YYYY-MM-DD); null when none has an end date"),
+      })
+      .nullable()
+      .describe(`Roadwork near the address (details: ${TOOL_PREFIX}_get_roadwork); null in area mode or when the data isn't loaded`),
+    city_news: z.array(DocSchema).describe("Up to 5 press releases and public notices from the last 60 days that mention the place, newest first"),
+    newcomer_links: z
+      .array(z.object({ topic: z.string().describe("Search used (French)"), id: z.string(), title: z.string(), url: z.string(), date: Str("Date of the page; null when unknown") }))
+      .describe("laval.ca pages on newcomer topics from the index; a topic without a close match is left out"),
+    not_available: z
+      .array(z.object({ topic: z.string(), note: z.string(), see_url: Str("laval.ca page from newcomer_links on this topic; null when none") }))
+      .describe("Things people often ask that the City doesn't publish as open data"),
+    data_notes: z.array(z.string()).describe("Caveats on the data, such as its age"),
+    documents_source: SourceSchema.describe("The laval.ca document index used for city_news and newcomer_links"),
+    source: SourceSchema,
+    sources: z.array(SourceSchema).describe("Every dataset consulted, with its version date"),
   }),
 } as const;
 type ToolName = keyof typeof OUTPUT_SCHEMAS;
@@ -1213,6 +1314,496 @@ function registerAddressTools(server: McpServer, env: Env) {
       }
     },
   );
+  registerNeighbourhoodGuide(server, env, od, address);
+}
+
+// ---------- neighbourhood guide ----------
+
+/** Newcomer topics searched in the laval.ca index (French, as the pages are). */
+export const GUIDE_TOPICS = ["nouveaux résidents", "collectes des matières résiduelles", "déneigement", "bibliothèques", "inscription aux activités", "permis animaux"] as const;
+
+/** Things people expect in a neighbourhood guide that the City doesn't publish as open data. */
+const NOT_AVAILABLE: { topic: string; note: string; link: (typeof GUIDE_TOPICS)[number] | null }[] = [
+  { topic: "Collection day for this address", note: "The City's open data has no collection calendar by address.", link: "collectes des matières résiduelles" },
+  { topic: "Snow-removal status", note: "Snow-removal operations in progress aren't in the City's open data.", link: "déneigement" },
+  { topic: "Schools", note: "The City's open data has no list of schools. Sites of type École in this guide are school gyms and rooms the City books for activities.", link: null },
+  { topic: "Bus stops", note: "Public transit stops aren't in the open data this service uses.", link: null },
+  { topic: "Library hours", note: "Library opening hours aren't in the City's open data.", link: "bibliothèques" },
+];
+
+const GUIDE_ITEMS_JSON = 10;
+const GUIDE_ITEMS_MARKDOWN = 5;
+/** Window for the nearest cycling path when none is within the radius. */
+const BIKE_WINDOW_M = 3000;
+const NEWS_DAYS = 60;
+
+type GuideOut = Out<"neighbourhood_guide">;
+type GuideCandidate = GuideOut["candidates"][number];
+type GuidePlaces = GuideOut["places"];
+type NewcomerLink = { topic: string; doc: DocRow };
+type PlacedSite = { site: SiteRow; distance: number | null };
+
+function guidePlaces(rows: PlacedSite[], cats: CategoryId[], byDistance: boolean): GuidePlaces {
+  const per = new Map<CategoryId, { site: SiteRow; distance: number | null; facilities: SiteFacility[] }[]>();
+  for (const r of rows) {
+    for (const [c, facilities] of siteCategories(r.site)) {
+      if (cats.includes(c)) per.set(c, [...(per.get(c) ?? []), { ...r, facilities }]);
+    }
+  }
+  const byName = (a: { site: SiteRow }, b: { site: SiteRow }) => a.site.name.localeCompare(b.site.name, "fr");
+  return cats.map((c) => {
+    const list = (per.get(c) ?? []).sort(byDistance ? (a, b) => (a.distance ?? Infinity) - (b.distance ?? Infinity) || byName(a, b) : byName);
+    return {
+      category: c,
+      label: CATEGORY_LABELS[c],
+      count: list.length,
+      items: list.slice(0, GUIDE_ITEMS_JSON).map(({ site, distance, facilities }) => ({
+        name: site.name,
+        type: site.site_type,
+        facilities: facilityLabels(facilities),
+        address_label: siteAddressLabel(site),
+        civic: site.civic,
+        street: site.geo_street ?? site.street,
+        phone: site.phone,
+        distance_m: distance === null ? null : Math.round(distance),
+        bookable: bookingNeeded(facilities),
+        location_match: site.match,
+      })),
+    };
+  });
+}
+
+function bikeSummary(rows: BikePathRow[], p: Pt, radius: number): NonNullable<GuideOut["bike_paths"]> {
+  let nearest = Infinity;
+  let total = 0;
+  const byType = new Map<string, number>();
+  for (const r of rows) {
+    let g: Geometry;
+    try {
+      g = parseWkt(r.wkt);
+    } catch {
+      continue; // checked at import
+    }
+    nearest = Math.min(nearest, distanceToGeometry(p, g));
+    const len = lengthWithinRadius(g, p, radius);
+    if (len <= 0) continue;
+    total += len;
+    if (r.equipment) byType.set(r.equipment, (byType.get(r.equipment) ?? 0) + len);
+  }
+  return {
+    nearest_distance_m: Number.isFinite(nearest) ? Math.round(nearest) : null,
+    length_km_within_radius: Math.round(total / 100) / 10,
+    types: [...byType].sort((a, b) => b[1] - a[1]).map(([t]) => t),
+  };
+}
+
+/** Recent press releases and notices that mention one of the names (in the title, summary or a matched passage). */
+async function cityNews(env: Env, names: string[]): Promise<DocRow[]> {
+  if (!names.length) return [];
+  try {
+    const r = await hybridSearch(env, { query: names.join(" "), kinds: ["news_release", "public_notice"], since: daysAgo(NEWS_DAYS), limit: 15, offset: 0 });
+    return r.hits
+      .filter((h) => {
+        const text = [h.doc.title, h.doc.summary ?? "", ...h.chunkIds.map((id) => r.texts.get(id) ?? "")].join("\n");
+        return names.some((n) => mentions(text, n));
+      })
+      .map((h) => h.doc)
+      .filter((d, i, all) => all.findIndex((x) => x.id === d.id) === i)
+      .sort((a, b) => (b.published_on ?? "").localeCompare(a.published_on ?? ""))
+      .slice(0, 5);
+  } catch (e) {
+    logErrorName("guide news search failed", e);
+    return [];
+  }
+}
+
+/** One laval.ca page per newcomer topic: the first strong match among the top 3, else none. */
+async function searchNewcomerLinks(env: Env): Promise<{ links: NewcomerLink[]; complete: boolean }> {
+  let complete = true;
+  const found = await Promise.all(
+    GUIDE_TOPICS.map(async (topic) => {
+      try {
+        const r = await hybridSearch(env, { query: topic, kinds: ["page"], limit: 3, offset: 0 });
+        if (r.degraded) complete = false; // keyword-only answer: don't keep it for a day
+        const h = r.hits.find((x) => x.strength === "strong");
+        return h ? ({ topic, doc: h.doc } as NewcomerLink) : null;
+      } catch (e) {
+        logErrorName("guide topic search failed", e);
+        complete = false;
+        return null;
+      }
+    }),
+  );
+  return { links: found.filter((x): x is NewcomerLink => !!x), complete };
+}
+
+type CachedLinks = { at: string; links: { topic: string; id: string }[] };
+
+/**
+ * The newcomer links, from the meta cache (GUIDE_LINKS_KEY) when it is under 24 hours old;
+ * every crawl run that indexes or removes a document deletes it (src/crawler.ts). The cached
+ * documents are re-read, so titles and URLs are current; if one is no longer indexed, the links
+ * are searched again. A failed cache read or write never fails the call.
+ */
+async function newcomerLinks(env: Env, store: Store, now = Date.now()): Promise<NewcomerLink[]> {
+  try {
+    const c = await store.getJson<CachedLinks>(GUIDE_LINKS_KEY);
+    const age = c ? now - Date.parse(c.at) : NaN;
+    if (c && Array.isArray(c.links) && age >= 0 && age < GUIDE_LINKS_TTL_MS) {
+      const docs = new Map((await store.docsByIds(c.links.map((l) => l.id))).map((d) => [d.id, d]));
+      const links = c.links.map((l) => ({ topic: l.topic, doc: docs.get(l.id) })).filter((l): l is NewcomerLink => !!l.doc && l.doc.status === "indexed");
+      if (links.length === c.links.length) return links;
+    }
+  } catch (e) {
+    logErrorName("guide links cache read failed", e);
+  }
+  const r = await searchNewcomerLinks(env);
+  if (r.complete) {
+    try {
+      await store.setJson(GUIDE_LINKS_KEY, { at: new Date(now).toISOString(), links: r.links.map((l) => ({ topic: l.topic, id: l.doc.id })) } satisfies CachedLinks);
+    } catch (e) {
+      logErrorName("guide links cache write failed", e);
+    }
+  }
+  return r.links;
+}
+
+const notAvailable = (links: NewcomerLink[]): GuideOut["not_available"] =>
+  NOT_AVAILABLE.map((n) => {
+    const l = n.link ? links.find((x) => x.topic === n.link) : undefined;
+    return { topic: n.topic, note: l ? `${n.note} See "${l.doc.title}" (${l.doc.url}), or call ${CITY_PHONE}.` : `${n.note} Call ${CITY_PHONE}.`, see_url: l ? l.doc.url : null };
+  });
+
+const inSector16 = (s: string | null) => s !== null && /^[1-6]$/.test(String(Number(s)));
+
+function registerNeighbourhoodGuide(server: McpServer, env: Env, od: OdStore, address: z.ZodString) {
+  const store = new Store(env.DB);
+  server.registerTool(
+    `${TOOL_PREFIX}_neighbourhood_guide`,
+    {
+      title: `${CITY_NAME} neighbourhood guide`,
+      description: [
+        `Builds a guide to a ${CITY_NAME} neighbourhood for newcomers and for residents who want to know their area better: parks, playgrounds, splash pads, pools, rinks and arenas, community centres, sports fields and skate parks, the city councillor, cycling and walking paths and roadwork near an address, recent City news about the area, and laval.ca pages on newcomer topics.`,
+        `Give exactly one of address (places within radius_m, nearest first) or area: an ex-ville such as Chomedey, Sainte-Rose or Laval-des-Rapides (${CITY_NAME}'s former towns, its neighbourhoods today), an electoral district ("district 12" or its name) or a planning sector ("sector 3"), with places sorted by name. Area names may have typos or missing accents; notes say how the name was read. When a name is both an ex-ville and a district, the ex-ville is used and candidates lists the other meanings.`,
+        `Do not use it for one detail: use ${TOOL_PREFIX}_get_councillor, ${TOOL_PREFIX}_get_roadwork or ${TOOL_PREFIX}_search_documents instead. Only ${CITY_NAME} is covered: another municipality gives status "not_found".`,
+        `The leisure sites come from the City's "Sites de loisirs" open data, last updated in January 2021, so the list may be out of date: say so, and suggest checking with the City before going. Some sites have no address in that data and can't be placed. Collection days, snow-removal status, schools, bus stops and library hours aren't in the open data (see not_available).`,
+        `A null field means unknown or not applicable. Ambiguous and not_found are normal results. ${OPEN_DATA_NOTE} newcomer_links and city_news come only from the laval.ca document index: cite their URLs and dates.`,
+      ].join(" "),
+      inputSchema: z.strictObject({
+        address: address.optional().describe('A street address in Laval with a civic number, e.g. "1 place du Souvenir". Give this or area, not both'),
+        area: z
+          .string()
+          .trim() // whitespace only is the same input error as an empty area
+          .min(1)
+          .max(100)
+          .optional()
+          .describe('An ex-ville (e.g. "Chomedey", "Sainte-Rose", "Laval-des-Rapides"), an electoral district ("district 12" or "Souvenir-Labelle") or a planning sector ("sector 3"). Give this or address, not both'),
+        radius_m: z.number().int().min(100).max(5000).default(1500).describe("Search radius around the address in metres (100 to 5000, default 1500). Not used with area"),
+        categories: z
+          .array(z.enum(CATEGORY_IDS))
+          .min(1)
+          .max(CATEGORY_IDS.length)
+          .optional()
+          .describe(`Only these place categories (default: all): ${CATEGORY_IDS.join(", ")}`),
+        response_format: format,
+      }),
+      outputSchema: OUTPUT_SCHEMAS[`${TOOL_PREFIX}_neighbourhood_guide`],
+      annotations: { ...READ_ONLY, title: "Neighbourhood guide" },
+    },
+    async (args) => {
+      try {
+        if ((args.address === undefined) === (args.area === undefined)) return fail("Give exactly one of `address` or `area`, then call again.");
+        const addresses = await od.state("addresses");
+        if (!addresses) return fail(NOT_LOADED);
+        const [districts, sectors, sites, bikes, roads, lastRun] = await Promise.all([
+          od.state("districts"),
+          od.state("sectors"),
+          od.state("sites"),
+          od.state("bike_paths"),
+          od.state("roadwork"),
+          store.getJson<{ at: string }>("last_run"),
+        ]);
+        const cats = args.categories?.length ? CATEGORY_IDS.filter((c) => args.categories!.includes(c)) : [...CATEGORY_IDS];
+        const documentsSource = siteSource(lastRun);
+        const used: [DatasetId, DatasetState][] = [["addresses", addresses]];
+        const use = (ds: DatasetId, s: DatasetState | null) => {
+          if (s && !used.some(([d]) => d === ds)) used.push([ds, s]);
+        };
+        use("sites", sites);
+        const sourcesOf = () => used.map(([d, s]) => sourceJson(d, s));
+        const mainSource = () => (sites ? sourceJson("sites", sites) : sourceJson("addresses", addresses));
+        const footer = () => sourcesFooter(used.map(([, s]) => s));
+
+        const miss = (status: "ambiguous" | "not_found", message: string, text: string, extra: { candidates?: GuideCandidate[]; suggestions?: string[]; notes?: string[] }) => {
+          const payload: GuideOut = {
+            status,
+            message,
+            place: null,
+            match: null,
+            notes: extra.notes ?? [],
+            candidates: extra.candidates ?? [],
+            suggestions: extra.suggestions ?? [],
+            radius_m: args.radius_m,
+            representation: null,
+            places: [],
+            bike_paths: null,
+            roadwork: null,
+            city_news: [],
+            newcomer_links: [],
+            not_available: notAvailable([]),
+            data_notes: [],
+            documents_source: documentsSource,
+            source: mainSource(),
+            sources: sourcesOf(),
+          };
+          return reply(args.response_format, payload, () => `${text}${footer()}`);
+        };
+
+        let place: NonNullable<GuideOut["place"]>;
+        let match: GuideOut["match"] = null;
+        let notes: string[] = [];
+        let candidates: GuideCandidate[] = [];
+        let message: string | null = null;
+        let representation: GuideOut["representation"] = null;
+        let bike: GuideOut["bike_paths"] = null;
+        let roadwork: GuideOut["roadwork"] = null;
+        let header: string;
+        let newsNames: string[];
+        let select: (s: SiteRow) => PlacedSite | null;
+        const districtJson = (h: PolygonHit) => ({ number: h.attrs.number ?? h.id, name: h.attrs.name ?? "" });
+        const repOf = (h: PolygonHit) => ({ district: districtJson(h), councillor: h.attrs.councillor || null, phone: h.attrs.phone || null, email: h.attrs.email || null });
+
+        if (args.address !== undefined) {
+          // ---------- address mode ----------
+          const loc = await locate(od, args.address);
+          if ("error" in loc) return loc.error;
+          if ("miss" in loc) {
+            return miss(loc.miss.status, loc.miss.message, loc.miss.text.replace(sourcesFooter([addresses]), ""), {
+              candidates: loc.miss.candidates.map((r) => ({ kind: "address" as const, label: addressLabel(r), input: addressLabel(r) })),
+              suggestions: loc.miss.suggestions,
+              notes: loc.miss.notes,
+            });
+          }
+          const f = loc.found;
+          const m = f.match;
+          const p: Pt = [m.x, m.y];
+          const [district, sector] = await Promise.all([layerAt(od, "districts", m), layerAt(od, "sectors", m)]);
+          use("districts", district.state);
+          use("sectors", sector.state);
+          match = f.quality;
+          notes = f.notes;
+          representation = district.hit ? repOf(district.hit) : null;
+          place = {
+            kind: "address",
+            label: addressLabel(m),
+            address: addrJson(m),
+            ex_ville: m.ex_ville,
+            district: district.hit ? districtJson(district.hit) : null,
+            planning_sector: sector.hit ? { number: sector.hit.attrs.number ?? sector.hit.id, name: sector.hit.attrs.name ?? "" } : null,
+            name_match: null,
+          };
+          header = matchHeader(f);
+          // The ex-ville, and the district's name when it is another name (Souvenir-Labelle in Chomedey).
+          newsNames = [m.ex_ville, district.hit?.attrs.name ?? ""].filter((n, i, all) => n && all.findIndex((x) => placeKey(x) === placeKey(n)) === i);
+          select = (s) => {
+            if (s.x === null || s.y === null) return null;
+            const d = Math.hypot(s.x - p[0], s.y - p[1]);
+            return d <= args.radius_m ? { site: s, distance: d } : null;
+          };
+          if (bikes) {
+            use("bike_paths", bikes);
+            const { rows } = await od.bikePathsNear(bikes.version, p, Math.max(args.radius_m, BIKE_WINDOW_M));
+            bike = bikeSummary(rows, p, args.radius_m);
+          }
+          if (roads) {
+            use("roadwork", roads);
+            const { rows } = await od.roadworkNear(roads.version, p, args.radius_m, { ...lavalNow(), includePlanned: true });
+            const ends = rows.map((r) => r.ends?.slice(0, 10)).filter((d): d is string => !!d).sort();
+            roadwork = { count_within_radius: rows.length, next_ending: ends[0] ?? null };
+          }
+        } else {
+          // ---------- area mode ----------
+          const area = args.area!;
+          const [dList, sList] = await Promise.all([
+            districts ? od.polygonList("district", districts.version) : Promise.resolve([] as PolygonHit[]),
+            sectors ? od.polygonList("sector", sectors.version) : Promise.resolve([] as PolygonHit[]),
+          ]);
+          use("districts", districts);
+          use("sectors", sectors);
+          const exVilles = addresses.ex_villes ?? [];
+          const named = (xs: PolygonHit[]) => xs.map((x) => ({ number: x.attrs.number ?? x.id, name: x.attrs.name ?? "" }));
+          const am = matchArea(area, exVilles, named(dList), named(sList));
+          const toCandidate = (a: AreaOption): GuideCandidate => ({ kind: a.kind, label: areaLabel(a), input: areaInput(a) });
+          if (am.status === "not_found") {
+            const msg =
+              am.reason === "other_municipality"
+                ? `${am.name} isn't covered: this guide covers the City of ${CITY_NAME} only. Give a ${CITY_NAME} ex-ville (such as Chomedey or Sainte-Rose), an electoral district, a planning sector or a ${CITY_NAME} street address.`
+                : am.reason === "whole_city"
+                  ? `Give a part of ${CITY_NAME}: an ex-ville such as Chomedey or Sainte-Rose, an electoral district ("district 12"), a planning sector ("sector 3") or a street address.`
+                  : `No ex-ville, electoral district or planning sector of ${CITY_NAME} matches "${area}". Try one of the ex-villes in suggestions, "district 12", "sector 3" or a street address.`;
+            return miss("not_found", msg, `${msg}${am.suggestions.length ? `\n${am.suggestions.map((x) => `- ${x}`).join("\n")}` : ""}`, { suggestions: am.suggestions });
+          }
+          if (am.status === "ambiguous") {
+            const cs = am.candidates.map(toCandidate);
+            const msg = `"${area}" matches several places. Ask the user which one, then call again with that area.`;
+            return miss("ambiguous", msg, `${msg}\n${cs.map((c) => `- ${c.label} (area "${c.input}")`).join("\n")}`, { candidates: cs, notes: am.notes });
+          }
+          const a = am.area;
+          notes = am.notes;
+          candidates = am.also.map(toCandidate);
+          const parts = [
+            !am.exact ? `Read "${area}" as ${areaLabel(a)}.` : "",
+            am.also.length ? `${a.name} is also the name of ${am.also.map(areaLabel).join(" and ")}: call again with ${am.also.map((x) => `area "${areaInput(x)}"`).join(" or ")} for that.` : "",
+          ].filter(Boolean);
+          message = parts.length ? parts.join(" ") : null;
+          header = `**${areaLabel(a)}**${am.exact ? "" : ` (read from "${area}")`}`;
+          let district: PolygonHit | null = null;
+          let sector: PolygonHit | null = null;
+          if (a.kind === "ex_ville") {
+            sector = sList.find((s) => sectorExVilles(s.attrs.name ?? "", [a.name]).length > 0) ?? null;
+            newsNames = [a.name];
+            select = (s) => (s.ex_ville === a.name ? { site: s, distance: null } : null);
+          } else if (a.kind === "district") {
+            const poly = districts ? await od.polygonById("district", districts.version, dList.find((d) => String(Number(d.id) || d.id) === a.id)?.id ?? a.id) : null;
+            district = poly;
+            representation = poly ? repOf(poly) : null;
+            let geom: Geometry | null = null;
+            try {
+              geom = poly ? parseWkt(poly.wkt) : null;
+            } catch {
+              geom = null;
+            }
+            newsNames = [a.name];
+            select = (s) => (geom && s.x !== null && s.y !== null && pointInGeometry([s.x, s.y], geom) ? { site: s, distance: null } : null);
+          } else {
+            const poly = sectors ? await od.polygonById("sector", sectors.version, sList.find((d) => String(Number(d.id) || d.id) === a.id)?.id ?? a.id) : null;
+            sector = poly;
+            let geom: Geometry | null = null;
+            try {
+              geom = poly ? parseWkt(poly.wkt) : null;
+            } catch {
+              geom = null;
+            }
+            const own = sectorExVilles(a.name, exVilles);
+            newsNames = own.length ? own : [a.name];
+            select = (s) => {
+              if (inSector16(s.sector_no)) return String(Number(s.sector_no)) === a.id ? { site: s, distance: null } : null;
+              // Regional sites and the Centre de la nature: placed by their address.
+              return geom && s.x !== null && s.y !== null && pointInGeometry([s.x, s.y], geom) ? { site: s, distance: null } : null;
+            };
+          }
+          place = {
+            kind: a.kind,
+            label: areaLabel(a),
+            address: null,
+            ex_ville: a.kind === "ex_ville" ? a.name : null,
+            district: district ? districtJson(district) : null,
+            planning_sector: sector ? { number: sector.attrs.number ?? sector.id, name: sector.attrs.name ?? "" } : null,
+            name_match: am.exact ? "exact" : "approximate",
+          };
+        }
+
+        const siteRows = sites ? await od.sitesAll(sites.version) : [];
+        const chosen = siteRows.map(select).filter((x): x is PlacedSite => !!x);
+        const places = guidePlaces(chosen, cats, args.address !== undefined);
+        const [news, links] = await Promise.all([cityNews(env, newsNames), newcomerLinks(env, store)]);
+
+        const dataNotes: string[] = [];
+        if (sites) {
+          dataNotes.push(`The leisure-site list (${sites.title}) is dated ${sites.data_date ?? "unknown"}, so it may be out of date. Check with the City before going.`);
+          const unplaced = sites.placement?.not_placed ?? 0;
+          if (unplaced && place.kind !== "sector") dataNotes.push(`${unplaced} of the ${sites.rows} leisure sites have no usable address in that data, so they can't be placed and aren't listed here.`);
+          if (place.kind === "sector") dataNotes.push("Sites are listed by the planning sector given in the leisure-site data.");
+          dataNotes.push("Phone numbers are the leisure office numbers listed for each sector.");
+        } else {
+          dataNotes.push("The leisure-site data isn't loaded into this service yet, so no places are listed.");
+        }
+        if (args.address === undefined) dataNotes.push("Cycling paths and roadwork are only given for a street address.");
+
+        const payload: GuideOut = {
+          status: "found",
+          message,
+          place,
+          match,
+          notes,
+          candidates,
+          suggestions: [],
+          radius_m: args.radius_m,
+          representation,
+          places,
+          bike_paths: bike,
+          roadwork,
+          city_news: news.map(docJson),
+          newcomer_links: links.map((l) => ({ topic: l.topic, id: l.doc.id, title: l.doc.title, url: l.doc.url, date: l.doc.published_on || null })),
+          not_available: notAvailable(links),
+          data_notes: dataNotes,
+          documents_source: documentsSource,
+          source: mainSource(),
+          sources: sourcesOf(),
+        };
+        const docLinks = [...news, ...links.map((l) => l.doc)].filter((d, i, all) => all.findIndex((x) => x.id === d.id) === i).map(linkTo);
+
+        const markdown = () => {
+          const out: string[] = [`## Neighbourhood guide: ${place.label}`, header];
+          if (message) out.push(`_${message}_`);
+          if (place.kind === "address") {
+            out.push(`- Ex-ville: ${place.ex_ville}`);
+            if (place.planning_sector) out.push(`- Planning sector: ${place.planning_sector.number} ${place.planning_sector.name}`);
+          } else if (place.planning_sector && place.kind === "ex_ville") out.push(`- Planning sector: ${place.planning_sector.number} ${place.planning_sector.name}`);
+          if (representation) {
+            out.push(
+              `- Electoral district ${representation.district.number} ${representation.district.name}, councillor ${representation.councillor ?? "not given"}${representation.phone ? `, ${representation.phone}` : ""}${representation.email ? `, ${representation.email}` : ""}`,
+            );
+          } else if (place.kind === "ex_ville" || place.kind === "sector") {
+            out.push(`- Councillor: depends on the street address. Give one to ${TOOL_PREFIX}_get_councillor.`);
+          }
+          out.push(args.address !== undefined ? `\n### Places within ${args.radius_m} m` : `\n### Places in ${place.label}`);
+          const empty: string[] = [];
+          for (const g of places) {
+            if (!g.count) {
+              empty.push(g.label.toLowerCase());
+              continue;
+            }
+            out.push(`**${g.label} (${g.count})**`);
+            for (const i of g.items.slice(0, GUIDE_ITEMS_MARKDOWN)) {
+              const bits = [
+                i.distance_m !== null ? `${i.distance_m} m` : null,
+                i.address_label,
+                i.facilities.length ? i.facilities.join(", ") : null,
+                i.bookable === false ? "some facilities usable without booking" : i.bookable === true ? "booking needed" : null,
+                i.type === "École" ? "school facility booked through the City" : null,
+              ].filter(Boolean);
+              out.push(`- ${i.name}${bits.length ? ` · ${bits.join(" · ")}` : ""}`);
+            }
+            if (g.count > GUIDE_ITEMS_MARKDOWN) out.push(`- _${g.count - GUIDE_ITEMS_MARKDOWN} more (up to ${GUIDE_ITEMS_JSON} with response_format=json)._`);
+          }
+          if (empty.length) out.push(`None listed: ${empty.join(", ")}.`);
+          if (bike) {
+            out.push(
+              `\n### Cycling and walking paths\n- ${bike.nearest_distance_m !== null ? `Nearest: ${bike.nearest_distance_m} m` : `None within ${Math.max(args.radius_m, BIKE_WINDOW_M)} m`}; ${bike.length_km_within_radius} km within ${args.radius_m} m${bike.types.length ? ` (${bike.types.join(", ")})` : ""}`,
+            );
+          }
+          if (roadwork) {
+            out.push(
+              `\n### Roadwork\n- ${roadwork.count_within_radius} current or planned obstruction(s) within ${args.radius_m} m${roadwork.next_ending ? `; the next one ends ${roadwork.next_ending}` : ""}. Details: ${TOOL_PREFIX}_get_roadwork.`,
+            );
+          }
+          out.push(`\n### City news mentioning ${newsNames.join(", ") || place.label} (last ${NEWS_DAYS} days)`);
+          out.push(news.length ? news.map((d) => `- ${dateLabel(d)} · ${KIND_LABELS[d.kind].en} · ${d.title}\n  ${d.url}`).join("\n") : "- None found in the index.");
+          out.push("\n### laval.ca pages for newcomers");
+          out.push(links.length ? links.map((l) => `- ${l.topic}: ${l.doc.title} · ${dateLabel(l.doc)}\n  ${l.doc.url}`).join("\n") : "- None found in the index.");
+          out.push("\n### Not in the open data");
+          for (const n of payload.not_available) out.push(`- ${n.topic}: ${n.note}`);
+          out.push("");
+          for (const n of dataNotes) out.push(`_${n}_`);
+          return `${out.join("\n")}${footer()}\n_Documents: ${SITE_ORIGIN} index, refreshed ${lastRun?.at ?? "never"}._`;
+        };
+        return reply(args.response_format, payload, markdown, docLinks);
+      } catch (e) {
+        return unexpected(e);
+      }
+    },
+  );
 }
 
 // ---------- resources (application-controlled) ----------
@@ -1358,6 +1949,32 @@ function registerPrompts(server: McpServer, store: Store) {
           `What did the ${CITY_NAME} city council or executive committee decide${subject ? ` about "${subject}"` : ""}${since ? ` since ${since}` : " recently"}? ` +
             `Use ${subject ? `${S} with kinds=["council_document"]` : `${L} with kinds=["council_document"]`}${since ? ` and since=${since}` : ""}, read the relevant documents with ${G}, ` +
             `and list each decision with its meeting date. ${cite}`,
+        ),
+      ],
+    }),
+  );
+
+  server.registerPrompt(
+    `${TOOL_PREFIX}_newcomer_guide`,
+    {
+      title: `Welcome guide to a ${CITY_NAME} neighbourhood`,
+      description: "A friendly guide to a neighbourhood for newcomers, from a street address or an area (ex-ville, district or sector).",
+      argsSchema: z.object({
+        address_or_area: z
+          .string()
+          .min(2)
+          .max(300)
+          .describe('A Laval street address ("1 place du Souvenir") or an area ("Chomedey", "Sainte-Rose", "district 12", "sector 3")'),
+      }),
+    },
+    ({ address_or_area }) => ({
+      messages: [
+        user(
+          `I'm new to ${CITY_NAME}, or want to get more out of my neighbourhood: "${address_or_area}". ` +
+            `Call ${TOOL_PREFIX}_neighbourhood_guide with address="${address_or_area}" if this is a street address with a civic number, otherwise with area="${address_or_area}". ` +
+            `If several places match, ask me which one. Then write a friendly welcome guide: my councillor, parks and playgrounds, pools, rinks and other leisure places nearby, cycling paths, recent City news, and the laval.ca pages for newcomers. ` +
+            `Cite the sources and their data dates, and say that the leisure-site list is from 2021 and may be out of date. Say what the guide can't tell me (not_available). Use only the URLs the tool returns. ` +
+            `Finish with the City's number, ${CITY_PHONE}, and 9-1-1 for emergencies.`,
         ),
       ],
     }),

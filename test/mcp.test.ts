@@ -35,10 +35,10 @@ const textOf = (r: any) => r.content.map((c: any) => c.text).join("\n");
 
 for (const era of ["legacy", "modern"] as const) {
   describe(`MCP over HTTP (${era} era)`, () => {
-    it("lists the three laval_ tools with read-only annotations", async () => {
+    it("lists the laval_ tools with read-only annotations", async () => {
       const c = await connect(era);
       const { tools } = await c.listTools();
-      expect(tools.map((t) => t.name).sort()).toEqual(["laval_get_councillor", "laval_get_document", "laval_get_roadwork", "laval_get_zoning", "laval_list_permits_near", "laval_list_updates", "laval_resolve_address", "laval_search_documents"]);
+      expect(tools.map((t) => t.name).sort()).toEqual(["laval_get_councillor", "laval_get_document", "laval_get_roadwork", "laval_get_zoning", "laval_list_permits_near", "laval_list_updates", "laval_neighbourhood_guide", "laval_resolve_address", "laval_search_documents"]);
       for (const t of tools) expect(t.annotations?.readOnlyHint).toBe(true);
       await c.close();
     });
@@ -135,10 +135,10 @@ for (const era of ["legacy", "modern"] as const) {
       await c.close();
     });
 
-    it("offers four prompts that point at the tools", async () => {
+    it("offers five prompts that point at the tools", async () => {
       const c = await connect(era);
       const { prompts } = await c.listPrompts();
-      expect(prompts.map((p) => p.name).sort()).toEqual(["laval_council_decisions", "laval_explain_document", "laval_find_bylaw", "laval_whats_new"]);
+      expect(prompts.map((p) => p.name).sort()).toEqual(["laval_council_decisions", "laval_explain_document", "laval_find_bylaw", "laval_newcomer_guide", "laval_whats_new"]);
       const p: any = await c.getPrompt({ name: "laval_find_bylaw", arguments: { subject: "piscines" } });
       expect(p.messages[0].content.text).toContain("piscines");
       expect(p.messages[0].content.text).toContain("laval_search_documents");

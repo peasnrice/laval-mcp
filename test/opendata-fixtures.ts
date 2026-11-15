@@ -142,6 +142,8 @@ export const PKG = {
   zoning: "cdu-type-milieux",
   sectors: "limites-des-secteurs-d-amenagement",
   roadwork: "chantiers-routiers",
+  sites: "sites-de-loisirs",
+  bike_paths: "pistes-cyclables-et-pietonnieres",
   permits: "permis-de-construction",
 } as const;
 export type Ds = keyof typeof PKG;
@@ -165,6 +167,8 @@ export function defaultDatasets(now = new Date(), opts: { permitsExtra?: number 
     zoning: { title: "CDU - Types de milieux", modified: "2026-10-02T10:00:00", csv: csv(ZONING_HEADER, zoningRows(), "\n") },
     sectors: { title: "Limites des secteurs d'aménagement", modified: "2025-04-01T14:22:41", csv: csv(SECTOR_HEADER, sectorRows(), "\r\n", false) },
     roadwork: { title: "Chantiers routiers", modified: isoDaysAgo(0, now) + "T05:00:00", csv: csv(ROADWORK_HEADER, roadworkRows(now)) },
+    sites: { title: "Sites de loisirs", modified: "2021-01-21T15:07:37.502713", csv: fixtureCsv("sites-real-sample.csv") },
+    bike_paths: { title: "Pistes cyclables et piétonnières", modified: "2026-04-10T13:20:05.000000", csv: fixtureCsv("bike-paths-real-sample.csv") },
     permits: { title: "Permis de construction", modified: "2026-03-31T21:06:11.361329", csv: csv(PERMIT_HEADER, permitRows(now, opts.permitsExtra ?? 0)) },
   };
 }

@@ -32,8 +32,9 @@ You can ask in any language. Most source documents are in French, and the assist
 - "What is the zoning at my address?"
 - "Is there roadwork planned near my street?"
 - "Which building permits were issued near this address since January?"
+- "I just moved to Chomedey. What is there near 1 place du Souvenir?"
 
-The connector also adds four ready-made shortcuts to your assistant's menu: what's new, find a by-law, council decisions, and explain a document.
+The connector also adds five ready-made shortcuts to your assistant's menu: what's new, find a by-law, council decisions, explain a document, and a welcome guide to a neighbourhood.
 
 ## What it covers
 
@@ -55,8 +56,10 @@ From the City's open data on Données Québec (licence CC-BY 4.0), for any Laval
 - the zoning (type de milieu from the Code de l'urbanisme)
 - roadwork nearby
 - building permits issued nearby since 2016
+- for an address or a neighbourhood (an ex-ville such as Chomedey, an electoral district or a planning sector): parks, playgrounds, splash pads, pools, rinks, community centres, sports fields and skate parks, from the City's list of leisure sites. That list was last updated in January 2021, so it may be out of date.
+- cycling and walking paths near an address
 
-It does not cover snow removal status, collection schedules, property assessments, tax bills, 311 requests, permit status or bookings. These would need data or permission from the City that this service doesn't have.
+It does not cover snow removal status, collection schedules, schools, bus stops, library hours, property assessments, tax bills, 311 requests, permit status or bookings. These would need data or permission from the City that this service doesn't have.
 
 ## The tools
 
@@ -70,6 +73,7 @@ The assistant picks the tool itself. You don't need to name them.
 - `laval_get_zoning` gives the zone at an address, with links to related sections of the Code de l'urbanisme.
 - `laval_get_roadwork` lists roadwork near an address: current, upcoming, and ended in the last 7 days.
 - `laval_list_permits_near` lists building permits issued near an address.
+- `laval_neighbourhood_guide` gives a guide to a neighbourhood from an address or an area name (ex-ville, district or planning sector): leisure places by category, the councillor, cycling paths and roadwork near an address, recent City news about the area, and laval.ca pages for newcomers. It also says what the open data doesn't cover.
 
 Each document can also be read as the resource `laval://document/{id}`.
 

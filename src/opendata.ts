@@ -8,8 +8,20 @@ import { DATASETS, DATASET_IDS, OPENDATA, OPENDATA_HOST, packageShowUrl, userAge
 import { streetKey } from "./address";
 import { csvRecords } from "./csv";
 import { logErrorName, type Env } from "./env";
-import { bboxOf, parseWkt, type Bbox, type Pt } from "./geo";
-import { BatchWriter, JsonRowWriter, LAYER_OF, OdStore, type DatasetState, type DatasetStatus, type Layer } from "./odstore";
+import { bboxOf, lineLength, parseWkt, pointInGeometry, type Bbox, type Geometry, type Pt } from "./geo";
+import {
+  BatchWriter,
+  JsonRowWriter,
+  LAYER_OF,
+  OdStore,
+  type AddressRow,
+  type DatasetState,
+  type DatasetStatus,
+  type Layer,
+  type SiteCandidate,
+  type SiteFacility,
+  type SitePlacement,
+} from "./odstore";
 
 /** Injected HTTP client (Workers: `(u, i) => fetch(u, i)`; tests: a stub). */
 export type OdFetch = (url: string, init?: RequestInit) => Promise<Response>;
@@ -295,6 +307,177 @@ export function polygonFromRecord(layer: Layer, rec: Record<string, string>): { 
   return { id, attrs, wkt };
 }
 
+// ---------- leisure sites (sites-de-loisirs) ----------
+
+/** A leisure site with its facilities, from the rows (one per facility) that share its cd_site. */
+export interface SiteRecord {
+  code: string;
+  name: string;
+  site_type: string | null;
+  sector_no: string | null;
+  sector_name: string | null;
+  phone: string | null;
+  civic: number | null;
+  street: string | null;
+  street_key: string;
+  postal_code: string | null;
+  facilities: SiteFacility[];
+}
+
+/** One sites-de-loisirs row: its site (null when it has no cd_site) and its facility (null when it has none). */
+export function siteRowFromRecord(rec: Record<string, string>): { site: Omit<SiteRecord, "facilities">; facility: SiteFacility | null } | null {
+  const code = clean(rec.cd_site);
+  if (!code) return null;
+  const civicText = (rec.no_civique ?? "").trim().match(/^(\d+)/);
+  const civic = civicText && Number(civicText[1]) > 0 ? Number(civicText[1]) : null;
+  const street = clean(rec.nom_rue);
+  const flag = (clean(rec.ind_sans_reserv) ?? "").toUpperCase();
+  const fName = clean(rec.nom_plateau);
+  const fType = clean(rec.descr_type_plateau);
+  return {
+    site: {
+      code,
+      name: clean(rec.nom_site) ?? code,
+      site_type: clean(rec.descr_type_site),
+      sector_no: clean(rec.no_secteur),
+      sector_name: clean(rec.nom_secteur),
+      phone: clean(rec.telephone),
+      civic,
+      street,
+      street_key: street ? streetKey(street) : "",
+      postal_code: clean(rec.code_postal)?.replace(/\s+/g, "").toUpperCase() ?? null,
+    },
+    facility:
+      fName || fType
+        ? { name: fName, type: fType, capacity: toInt(rec.capacite), no_booking: flag === "O" ? true : flag === "N" ? false : null }
+        : null,
+  };
+}
+
+export type SiteMatch = { row: AddressRow; match: "exact" | "nearest_civic" };
+
+/**
+ * Picks where a site is among the addresses that fit it (several ex-villes can have the same
+ * street name): one ex-ville left wins; otherwise the one inside the site's planning sector
+ * (no_secteur 1 to 6) when exactly one is; otherwise none (never a guess).
+ */
+export function pickSiteAddress(candidates: AddressRow[], sectorGeom: Geometry | null): AddressRow | null {
+  const byExVille = new Map<string, AddressRow>();
+  // Plain number first, then by letter: 3325 before 3325A.
+  for (const c of [...candidates].sort((a, b) => (a.letter || "").localeCompare(b.letter || ""))) if (!byExVille.has(c.ex_ville)) byExVille.set(c.ex_ville, c);
+  const rows = [...byExVille.values()];
+  if (rows.length === 1) return rows[0];
+  if (!rows.length || !sectorGeom) return null;
+  const inside = rows.filter((r) => pointInGeometry([r.x, r.y], sectorGeom));
+  return inside.length === 1 ? inside[0] : null;
+}
+
+/** Exact civic and street first; else the nearest number on the street, at most `maxGap` away. */
+export function chooseSiteLocation(exact: SiteCandidate[], nearest: SiteCandidate[], sectorGeom: Geometry | null, maxGap: number): SiteMatch | null {
+  if (exact.length) {
+    const row = pickSiteAddress(exact, sectorGeom);
+    return row ? { row, match: "exact" } : null;
+  }
+  const gap = (c: SiteCandidate) => Math.abs(c.civic - c.target);
+  const close = nearest.filter((c) => gap(c) <= maxGap);
+  let row = close.length ? pickSiteAddress(close, sectorGeom) : null;
+  if (!row && close.length > 1) {
+    // Still several ex-villes (the street crosses the sector): the one whose number is closest, if only one is.
+    const inSector = sectorGeom ? close.filter((c) => pointInGeometry([c.x, c.y], sectorGeom)) : [];
+    const pool = inSector.length ? inSector : close;
+    const best = Math.min(...pool.map(gap));
+    const top = pool.filter((c) => gap(c) === best);
+    if (top.length === 1) row = top[0];
+  }
+  return row ? { row, match: "nearest_civic" } : null;
+}
+
+/** Places every site against the active address version; sites that can't be placed keep null coordinates. */
+async function placeSites(od: OdStore, sites: SiteRecord[], addressVersion: number | null, sectorVersion: number | null): Promise<Map<string, SiteMatch>> {
+  const out = new Map<string, SiteMatch>();
+  if (addressVersion === null) return out;
+  const sectors = new Map<string, Geometry>();
+  if (sectorVersion !== null) {
+    for (const p of await od.polygonGeometries("sector", sectorVersion)) {
+      try {
+        sectors.set(String(Number(p.id)), parseWkt(p.wkt));
+      } catch {
+        // Checked at import of the sectors; a bad one just can't help choose.
+      }
+    }
+  }
+  const pairs = sites.filter((s) => s.civic !== null && s.street_key).map((s): [string, string, number] => [s.code, s.street_key, s.civic!]);
+  const groupBy = (rows: SiteCandidate[]) => {
+    const m = new Map<string, SiteCandidate[]>();
+    for (const r of rows) m.set(r.code, [...(m.get(r.code) ?? []), r]);
+    return m;
+  };
+  // Small batches keep each JSON parameter and each query small.
+  for (let k = 0; k < pairs.length; k += 100) {
+    const chunk = pairs.slice(k, k + 100);
+    const exact = groupBy(await od.addressesForSites(addressVersion, chunk));
+    const rest = chunk.filter((p) => !exact.has(p[0]));
+    const nearest = groupBy(await od.nearestForSites(addressVersion, rest));
+    for (const [code] of chunk) {
+      const site = sites.find((s) => s.code === code)!;
+      const geom = site.sector_no ? sectors.get(String(Number(site.sector_no))) ?? null : null;
+      const m = chooseSiteLocation(exact.get(code) ?? [], nearest.get(code) ?? [], geom, OPENDATA.siteMaxCivicGap);
+      if (m) out.set(code, m);
+    }
+  }
+  return out;
+}
+
+const SITE_SQL = `INSERT INTO od_sites (version, code, name, site_type, sector_no, sector_name, phone, civic, street, postal_code,
+    facilities, x, y, ex_ville, geo_street, geo_civic, match)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+
+// ---------- bike paths (pistes-cyclables-et-pietonnieres) ----------
+
+export interface BikePathRecord {
+  type_code: string | null;
+  equipment: string | null;
+  surface: string | null;
+  route_verte: string | null;
+  route_cmm: string | null;
+  velo_express: string | null;
+  agro_circuit: string | null;
+  tour_ile: string | null;
+  length_m: number;
+  bbox: Bbox;
+  wkt: string;
+}
+
+/** pistes-cyclables-et-pietonnieres row → path, or null when the geometry has no line. */
+export function bikePathFromRecord(rec: Record<string, string>): BikePathRecord | null {
+  const wkt = (rec.WKT ?? "").trim();
+  let g: Geometry;
+  try {
+    g = parseWkt(wkt);
+  } catch {
+    return null;
+  }
+  const bbox = g.lines.length ? bboxOf(g) : null;
+  if (!bbox) return null;
+  return {
+    type_code: clean(rec.TYPE_VOIE),
+    equipment: clean(rec.TYPE_EQUIPEMENT),
+    surface: clean(rec.REVETEMENT_VOIE),
+    route_verte: clean(rec.ROUTE_VERTE_NO),
+    route_cmm: clean(rec.ROUTE_CMM),
+    velo_express: clean(rec.VELO_EXPRESS),
+    agro_circuit: clean(rec.CIRCUIT_AGROTOURISTIQUE),
+    tour_ile: clean(rec.TOUR_ILE),
+    length_m: Math.round(g.lines.reduce((t, l) => t + lineLength(l), 0) * 10) / 10,
+    bbox,
+    wkt,
+  };
+}
+
+const BIKE_SQL = `INSERT INTO od_bike_paths (version, type_code, equipment, surface, route_verte, route_cmm, velo_express, agro_circuit,
+    tour_ile, length_m, minx, miny, maxx, maxy, wkt)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+
 const REQUIRED: Record<DatasetId, string[]> = {
   addresses: ["CIVIQUE", "ALPHA", "RUE", "EX_VILLE", "WKT"],
   districts: ["NOM", "NUMERO", "CONSEILLER", "TEL_CELL", "COURRIEL", "WKT"],
@@ -302,11 +485,21 @@ const REQUIRED: Record<DatasetId, string[]> = {
   sectors: ["SECTEUR", "NO_SECTEUR", "WKT"],
   roadwork: ["TYPE", "STATUT", "DATE_DEBUT", "DATE_FIN", "ENTRAVE", "CIRCULATION", "RESPONSABLE", "LOCALISATION", "WKT"],
   permits: ["NO_PERMIS", "TYPE_PERMIS_DESCR", "TYPE_BATIMENT", "DATE_EMISSION", "COUT_PERMIS", "NOMBRE_LOGEMENTS", "ADRESSE", "EXVILLE_DESCR"],
+  // Checked 2026-11-15 on the real files. These two must have exactly these columns (see EXACT_COLUMNS).
+  sites: ["no_secteur", "nom_secteur", "telephone", "cd_site", "nom_site", "descr_type_site", "no_civique", "nom_rue", "code_postal", "no_plateau", "nom_plateau", "capacite", "descr_type_plateau", "ind_sans_reserv"],
+  bike_paths: ["TYPE_VOIE", "TYPE_EQUIPEMENT", "REVETEMENT_VOIE", "ROUTE_VERTE_NO", "ROUTE_CMM", "VELO_EXPRESS", "CIRCUIT_AGROTOURISTIQUE", "TOUR_ILE", "WKT"],
 };
+
+/** Datasets refused when their header differs at all from REQUIRED (a column added, removed or renamed). */
+const EXACT_COLUMNS = new Set<DatasetId>(["sites", "bike_paths"]);
 
 export function checkColumns(ds: DatasetId, rec: Record<string, string>) {
   const missing = REQUIRED[ds].filter((c) => !(c in rec));
   if (missing.length) throw new SchemaError(`missing columns: ${missing.join(", ")}`);
+  if (EXACT_COLUMNS.has(ds)) {
+    const extra = Object.keys(rec).filter((c) => !REQUIRED[ds].includes(c));
+    if (extra.length) throw new SchemaError(`unexpected columns: ${extra.length}`);
+  }
 }
 
 // ---------- loaders ----------
@@ -348,7 +541,13 @@ function coordCheck(bad: number, total: number) {
   if (total >= 10 && bad > total / 2) throw new CoordinateSystemError("coordinates are not MTM zone 8");
 }
 
-async function loadRecords(ds: DatasetId, ctx: LoadCtx, records: AsyncIterable<Record<string, string>>, addressVersion: number | null): Promise<LoadResult> {
+async function loadRecords(
+  ds: DatasetId,
+  ctx: LoadCtx,
+  records: AsyncIterable<Record<string, string>>,
+  deps: { addressVersion: number | null; sectorVersion: number | null },
+): Promise<LoadResult> {
+  const addressVersion = deps.addressVersion;
   const db = ctx.od.d1;
   const w = new BatchWriter(db);
   let rows = 0;
@@ -396,6 +595,61 @@ async function loadRecords(ds: DatasetId, ctx: LoadCtx, records: AsyncIterable<R
     await jw.flush();
     const g = await db.prepare("SELECT COUNT(*) AS n FROM od_permits WHERE version = ?1 AND x IS NOT NULL").bind(ctx.version).first<{ n: number }>();
     return { rows, skipped, extra: { geocoded: g?.n ?? 0 } };
+  }
+
+  if (ds === "sites") {
+    // ~1,300 rows (one per facility) for ~250 sites: grouped in memory, then placed and written.
+    const sites = new Map<string, SiteRecord>();
+    for await (const rec of records) {
+      header(rec);
+      const r = siteRowFromRecord(rec);
+      if (!r) {
+        skipped++;
+        continue;
+      }
+      const s = sites.get(r.site.code) ?? { ...r.site, facilities: [] };
+      if (r.facility) s.facilities.push(r.facility);
+      sites.set(r.site.code, s);
+    }
+    const list = [...sites.values()];
+    const placed = await placeSites(ctx.od, list, addressVersion, deps.sectorVersion);
+    const placement: SitePlacement = { exact: 0, nearest_civic: 0, not_placed: 0 };
+    for (const s of list) {
+      const m = placed.get(s.code) ?? null;
+      placement[m ? m.match : "not_placed"]++;
+      if (m && !inLavalMtm8([m.row.x, m.row.y])) bad++;
+      const facilities = JSON.stringify(s.facilities.slice(0, 200));
+      const stmt = db
+        .prepare(SITE_SQL)
+        .bind(ctx.version, s.code, s.name, s.site_type, s.sector_no, s.sector_name, s.phone, s.civic, s.street, s.postal_code, facilities,
+          m?.row.x ?? null, m?.row.y ?? null, m?.row.ex_ville ?? null, m?.row.street ?? null, m?.row.civic ?? null, m?.match ?? null);
+      await w.add(stmt, facilities.length + 500);
+      rows++;
+    }
+    coordCheck(bad, placement.exact + placement.nearest_civic);
+    await w.flush();
+    return { rows, skipped, extra: { geocoded: placement.exact + placement.nearest_civic, placement } };
+  }
+
+  if (ds === "bike_paths") {
+    for await (const rec of records) {
+      header(rec);
+      const r = bikePathFromRecord(rec);
+      if (!r) {
+        skipped++;
+        continue;
+      }
+      if (!bboxInLaval(r.bbox)) bad++;
+      const b = r.bbox;
+      const stmt = db
+        .prepare(BIKE_SQL)
+        .bind(ctx.version, r.type_code, r.equipment, r.surface, r.route_verte, r.route_cmm, r.velo_express, r.agro_circuit, r.tour_ile, r.length_m, b.minx, b.miny, b.maxx, b.maxy, r.wkt);
+      await w.add(stmt, r.wkt.length + 300);
+      rows++;
+    }
+    coordCheck(bad, rows);
+    await w.flush();
+    return { rows, skipped };
   }
 
   if (ds === "roadwork") {
@@ -513,12 +767,19 @@ export async function runOpenData(env: Env, opts: OpenDataOptions): Promise<Open
 async function importDataset(od: OdStore, ds: DatasetId, c: { fetcher: OdFetch; ua: string; now: Date; force: boolean }): Promise<DatasetStatus> {
   const pkg = await packageShow(c.fetcher, DATASETS[ds].pkg, c.ua);
   const res = pickCsvResource(pkg);
-  const addrState = ds === "permits" ? await od.state("addresses") : null;
-  // Permits are geocoded against the addresses, so a new address version reloads them.
-  const sourceKey = ds === "permits" ? `${res.modified}|addresses:${addrState?.version ?? "none"}` : res.modified;
+  const addrState = ds === "permits" || ds === "sites" ? await od.state("addresses") : null;
+  const sectorState = ds === "sites" ? await od.state("sectors") : null;
+  // Permits and sites are geocoded against the addresses (sites also use the sectors), so a new
+  // version of those reloads them.
+  const sourceKey =
+    ds === "permits"
+      ? `${res.modified}|addresses:${addrState?.version ?? "none"}`
+      : ds === "sites"
+        ? `${res.modified}|addresses:${addrState?.version ?? "none"}|sectors:${sectorState?.version ?? "none"}`
+        : res.modified;
   const cur = await od.state(ds);
   if (!c.force && cur?.source_key === sourceKey) {
-    return { at: new Date().toISOString(), ok: true, skipped: "unchanged", rows: cur.rows, version: cur.version };
+    return { at: new Date().toISOString(), ok: true, skipped: "unchanged", rows: cur.rows, version: cur.version, ...(cur.placement ? { placement: cur.placement } : {}) };
   }
   // Leftovers of an interrupted load (any version but the active one).
   await od.deleteRows(ds, { except: cur?.version ?? null });
@@ -529,7 +790,10 @@ async function importDataset(od: OdStore, ds: DatasetId, c: { fetcher: OdFetch; 
       await dl.body?.cancel().catch(() => {});
       throw new HttpStatusError(dl.status);
     }
-    const r = await loadRecords(ds, { od, version, now: c.now }, csvRecords(dl.body, OPENDATA.maxBytes), addrState?.version ?? null);
+    const r = await loadRecords(ds, { od, version, now: c.now }, csvRecords(dl.body, OPENDATA.maxBytes), {
+      addressVersion: addrState?.version ?? null,
+      sectorVersion: sectorState?.version ?? null,
+    });
     if (!r.rows) throw new EmptyDatasetError("no rows");
     const state: DatasetState = {
       version,
@@ -547,5 +811,6 @@ async function importDataset(od: OdStore, ds: DatasetId, c: { fetcher: OdFetch; 
   }
   // Old rows go after the switch; if this fails, the next run removes them.
   await od.deleteRows(ds, { except: version }).catch((e) => logErrorName(`opendata ${ds} old rows`, e));
-  return { at: new Date().toISOString(), ok: true, rows: (await od.state(ds))?.rows, version };
+  const loaded = await od.state(ds);
+  return { at: new Date().toISOString(), ok: true, rows: loaded?.rows, version, ...(loaded?.placement ? { placement: loaded.placement } : {}) };
 }

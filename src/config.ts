@@ -123,15 +123,31 @@ export const datasetPageUrl = (name: string) => `${OPENDATA_ORIGIN}/recherche/da
 export const OPENDATA_CRON = "0 8 * * *";
 export const OPENDATA_LICENCE = "CC-BY 4.0";
 
-export type DatasetId = "addresses" | "districts" | "zoning" | "sectors" | "roadwork" | "permits";
+/**
+ * Meta key caching the neighbourhood guide's newcomer links (one search per topic). Valid for
+ * GUIDE_LINKS_TTL_MS, and deleted by any crawl run that indexed or removed a document.
+ */
+export const GUIDE_LINKS_KEY = "guide_links";
+export const GUIDE_LINKS_TTL_MS = 24 * 60 * 60 * 1000;
 
-/** CKAN package names, verified 2026-11-15 with package_show. Import order matters: addresses first (permits are geocoded against them). */
+export type DatasetId = "addresses" | "districts" | "zoning" | "sectors" | "roadwork" | "sites" | "bike_paths" | "permits";
+
+/**
+ * CKAN package names, verified 2026-11-15 with package_show. Import order matters: addresses
+ * first (permits and leisure sites are geocoded against them), sectors before sites (the planning
+ * sector picks between ex-villes), and the two small datasets before the 40 MB permits file so a
+ * run that hits the time limit still loads them.
+ */
 export const DATASETS: Record<DatasetId, { pkg: string }> = {
   addresses: { pkg: "geolocalisation-des-adresses" },
   districts: { pkg: "limites-des-districts-electoraux-des-dernieres-elections-municipales" },
   zoning: { pkg: "cdu-type-milieux" },
   sectors: { pkg: "limites-des-secteurs-d-amenagement" },
   roadwork: { pkg: "chantiers-routiers" },
+  // Resource last modified 2021-01-21: the tools say this list is from 2021 and may be out of date.
+  sites: { pkg: "sites-de-loisirs" },
+  // Resource last modified 2026-04-10. Lines in MTM zone 8, like roadwork.
+  bike_paths: { pkg: "pistes-cyclables-et-pietonnieres" },
   permits: { pkg: "permis-de-construction" },
 };
 export const DATASET_IDS = Object.keys(DATASETS) as DatasetId[];
@@ -151,6 +167,12 @@ export const OPENDATA = {
   runTimeMs: 11 * 60 * 1000,
   permitsSince: "2016-01-01",
   roadworkKeepDays: 7,
+  /**
+   * A leisure site whose civic number isn't in the address list is placed at the nearest number
+   * on the same street, but only when that number is at most this far off (on 2026-11-15 the
+   * sites that matched this way were 1 to 27 numbers off).
+   */
+  siteMaxCivicGap: 100,
 };
 
 export const userAgent = (projectUrl?: string) =>

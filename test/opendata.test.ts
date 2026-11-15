@@ -92,7 +92,7 @@ describe("importer: host allow-list", () => {
 // ---------- importer behaviour ----------
 
 describe("importer: runs", () => {
-  it("loads all six datasets via the injected fetcher only (global fetch never used), then skips unchanged ones", async () => {
+  it("loads all eight datasets via the injected fetcher only (global fetch never used), then skips unchanged ones", async () => {
     const { env } = makeEnv();
     const dq = new FakeDQ();
     dq.chunk = 37; // chunk boundaries everywhere (inside quotes, CRLF, UTF-8 sequences)
@@ -108,12 +108,12 @@ describe("importer: runs", () => {
     expect(JSON.parse(sector.attrs).name).toBe("Vimont, Auteuil");
 
     const downloads = (calls: string[]) => calls.filter((u) => u.endsWith(".csv"));
-    expect(downloads(dq.calls).length).toBe(6);
+    expect(downloads(dq.calls).length).toBe(8);
     dq.calls = [];
     const r2 = await runOpenData(env, { fetch: dq.fetch });
     for (const k of Object.keys(PKG)) expect((r2.datasets as any)[k], k).toMatchObject({ ok: true, skipped: "unchanged" });
     expect(downloads(dq.calls)).toEqual([]);
-    expect(dq.calls.length).toBe(6); // package_show only
+    expect(dq.calls.length).toBe(8); // package_show only
 
     // force=true reloads.
     const r3 = await runOpenData(env, { fetch: dq.fetch, force: true, datasets: ["sectors"] });

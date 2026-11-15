@@ -43,6 +43,7 @@ export function fakeD1(): D1Database & { raw: DatabaseSync } {
   const db = new DatabaseSync(":memory:");
   db.exec(fixtureTextFromRoot("migrations/0001_init.sql"));
   db.exec(fixtureTextFromRoot("migrations/0002_opendata.sql"));
+  db.exec(fixtureTextFromRoot("migrations/0003_neighbourhood.sql"));
   return {
     raw: db,
     prepare: (sql: string) => new FakeStmt(db, sql),

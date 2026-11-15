@@ -19,8 +19,20 @@ export interface DatasetState {
   loaded_at: string;
   /** addresses only: the ex-ville names present. */
   ex_villes?: string[];
-  /** permits only: how many got coordinates. */
+  /** permits and sites: how many got coordinates. */
   geocoded?: number;
+  /** sites only: how each site was placed on the map. */
+  placement?: SitePlacement;
+}
+
+/** How the leisure sites were placed at import (sites-de-loisirs has no coordinates). */
+export interface SitePlacement {
+  /** Civic number and street found in the address list. */
+  exact: number;
+  /** Street found, number not: the nearest number on the street was used. */
+  nearest_civic: number;
+  /** No address, street not in the list, or several ex-villes and no way to choose. */
+  not_placed: number;
 }
 
 /** Outcome of the last attempt for a dataset (meta `od_status:<dataset>`). */
@@ -32,6 +44,8 @@ export interface DatasetStatus {
   error?: string;
   rows?: number;
   version?: number;
+  /** sites only: how the sites were placed. */
+  placement?: SitePlacement;
 }
 
 export interface AddressRow {
@@ -100,8 +114,49 @@ export const TABLE_OF: Record<DatasetId, string> = {
   zoning: "od_polygons",
   sectors: "od_polygons",
   roadwork: "od_roadwork",
+  sites: "od_sites",
+  bike_paths: "od_bike_paths",
   permits: "od_permits",
 };
+
+/** One facility (plateau) of a leisure site. */
+export interface SiteFacility {
+  name: string | null;
+  type: string | null;
+  capacity: number | null;
+  /** ind_sans_reserv: true "O" (usable without booking), false "N", null when not given. */
+  no_booking: boolean | null;
+}
+
+export interface SiteRow {
+  code: string;
+  name: string;
+  site_type: string | null;
+  sector_no: string | null;
+  sector_name: string | null;
+  phone: string | null;
+  civic: number | null;
+  street: string | null;
+  postal_code: string | null;
+  facilities: SiteFacility[];
+  x: number | null;
+  y: number | null;
+  ex_ville: string | null;
+  geo_street: string | null;
+  geo_civic: number | null;
+  match: "exact" | "nearest_civic" | null;
+}
+
+export interface BikePathRow {
+  equipment: string | null;
+  route_verte: string | null;
+  route_cmm: string | null;
+  velo_express: string | null;
+  wkt: string;
+}
+
+/** An address that may place a leisure site: `code` is the site, `target` the civic number looked for. */
+export type SiteCandidate = AddressRow & { code: string; target: number };
 
 /** Most rows a radius query reads before computing exact distances. */
 const NEAR_CAP = 5000;
@@ -273,6 +328,40 @@ export class OdStore {
       .first<AddressRow>();
   }
 
+  /**
+   * Addresses for many (site, street key, civic) triples in one query. CROSS JOIN keeps json_each
+   * as the outer loop so the (version, street_key, civic) index is used: with a plain JOIN the
+   * planner scanned the whole table (28 M rows read on D1, 2026-11-15).
+   */
+  async addressesForSites(version: number, pairs: [string, string, number][]): Promise<SiteCandidate[]> {
+    if (!pairs.length) return [];
+    const r = await this.db
+      .prepare(
+        `SELECT j.value->>0 AS code, j.value->>2 AS target, a.civic, a.letter, a.street, a.street_key, a.ex_ville, a.x, a.y
+         FROM json_each(?2) j CROSS JOIN od_addresses a
+         ON a.version = ?1 AND a.street_key = j.value->>1 AND a.civic = j.value->>2`,
+      )
+      .bind(version, JSON.stringify(pairs))
+      .all<SiteCandidate>();
+    return r.results;
+  }
+
+  /** For each (site, street key, civic): the address with the nearest number on that street, one per ex-ville. */
+  async nearestForSites(version: number, pairs: [string, string, number][]): Promise<SiteCandidate[]> {
+    if (!pairs.length) return [];
+    const r = await this.db
+      .prepare(
+        `SELECT code, target, civic, letter, street, street_key, ex_ville, x, y FROM (
+           SELECT j.value->>0 AS code, j.value->>2 AS target, a.civic, a.letter, a.street, a.street_key, a.ex_ville, a.x, a.y,
+             ROW_NUMBER() OVER (PARTITION BY j.value->>0, a.ex_ville ORDER BY ABS(a.civic - (j.value->>2)), a.letter) AS rn
+           FROM json_each(?2) j CROSS JOIN od_addresses a ON a.version = ?1 AND a.street_key = j.value->>1)
+         WHERE rn = 1`,
+      )
+      .bind(version, JSON.stringify(pairs))
+      .all<SiteCandidate>();
+    return r.results;
+  }
+
   // ---------- polygons ----------
 
   async polygonsAt(layer: Layer, version: number, p: Pt): Promise<PolygonHit[]> {
@@ -300,6 +389,59 @@ export class OdStore {
       .bind(layer, version)
       .all<{ id: string; attrs: string }>();
     return r.results.map((x) => ({ id: x.id, attrs: JSON.parse(x.attrs) }));
+  }
+
+  /** Every polygon of a layer with its geometry text (sectors: 6 rows; districts: 22). */
+  async polygonGeometries(layer: Layer, version: number): Promise<(PolygonHit & { wkt: string })[]> {
+    const r = await this.db
+      .prepare("SELECT id, attrs, wkt FROM od_polygons WHERE layer = ?1 AND version = ?2 ORDER BY CAST(id AS INTEGER), id LIMIT 500")
+      .bind(layer, version)
+      .all<{ id: string; attrs: string; wkt: string }>();
+    return r.results.map((x) => ({ id: x.id, attrs: JSON.parse(x.attrs), wkt: x.wkt }));
+  }
+
+  async polygonById(layer: Layer, version: number, id: string): Promise<(PolygonHit & { wkt: string }) | null> {
+    const row = await this.db
+      .prepare("SELECT id, attrs, wkt FROM od_polygons WHERE layer = ?1 AND version = ?2 AND id = ?3 LIMIT 1")
+      .bind(layer, version, id)
+      .first<{ id: string; attrs: string; wkt: string }>();
+    return row ? { id: row.id, attrs: JSON.parse(row.attrs), wkt: row.wkt } : null;
+  }
+
+  // ---------- leisure sites and bike paths ----------
+
+  /** Every leisure site of a version (252 in the 2021 file): the guide filters them in the Worker. */
+  async sitesAll(version: number): Promise<SiteRow[]> {
+    const r = await this.db
+      .prepare(
+        `SELECT code, name, site_type, sector_no, sector_name, phone, civic, street, postal_code, facilities, x, y, ex_ville, geo_street, geo_civic, match
+         FROM od_sites WHERE version = ?1 LIMIT 5000`,
+      )
+      .bind(version)
+      .all<Omit<SiteRow, "facilities"> & { facilities: string }>();
+    return r.results.map((row) => {
+      let facilities: SiteFacility[] = [];
+      try {
+        const f = JSON.parse(row.facilities);
+        if (Array.isArray(f)) facilities = f;
+      } catch {
+        // Written by the importer as JSON; an unreadable value just lists no facility.
+      }
+      return { ...row, facilities };
+    });
+  }
+
+  /** Paths whose bounding box comes within `window` metres of p (exact distances are computed by the caller). */
+  async bikePathsNear(version: number, p: Pt, window: number): Promise<{ rows: BikePathRow[]; capped: boolean }> {
+    const r = await this.db
+      .prepare(
+        `SELECT equipment, route_verte, route_cmm, velo_express, wkt FROM od_bike_paths
+         WHERE version = ?1 AND minx <= ?2 + ?4 AND maxx >= ?2 - ?4 AND miny <= ?3 + ?4 AND maxy >= ?3 - ?4
+         LIMIT ?5`,
+      )
+      .bind(version, p[0], p[1], window, NEAR_CAP)
+      .all<BikePathRow>();
+    return { rows: r.results, capped: r.results.length >= NEAR_CAP };
   }
 
   // ---------- roadwork ----------

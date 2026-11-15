@@ -186,6 +186,18 @@ const CASES = (): Case[] => [
   { tool: "laval_list_permits_near", name: "none nearby", args: { address: FAR }, status: "found", check: (s) => expect(s).toMatchObject({ results: [], total: 0, next_offset: null, has_more: false }) },
   { tool: "laval_list_permits_near", name: "ambiguous", args: { address: "100 rue Principale" }, status: "ambiguous", check: (s) => expect(s).toMatchObject({ results: [], next_offset: null }) },
   { tool: "laval_list_permits_near", name: "not_found", args: { address: "12 rue Totalement Inexistante" }, status: "not_found" },
+  // Neighbourhood guide (tester, neighbourhood-guide.md): both modes and every miss.
+  { tool: "laval_neighbourhood_guide", name: "address", args: { address: A }, status: "found", check: (s) => expect(s).toMatchObject({ place: { kind: "address", ex_ville: "Chomedey", name_match: null }, match: "exact", representation: { district: { number: "10" } } }) },
+  { tool: "laval_neighbourhood_guide", name: "address far", args: { address: FAR, radius_m: 100 }, status: "found", check: (s) => expect(s).toMatchObject({ representation: null, place: { district: null } }) },
+  { tool: "laval_neighbourhood_guide", name: "address ambiguous", args: { address: "100 rue Principale" }, status: "ambiguous", check: (s) => expect(s).toMatchObject({ place: null, representation: null, places: [], bike_paths: null, roadwork: null, city_news: [], newcomer_links: [] }) },
+  { tool: "laval_neighbourhood_guide", name: "address not_found", args: { address: "12 rue Totalement Inexistante" }, status: "not_found", check: (s) => expect(s.place).toBeNull() },
+  { tool: "laval_neighbourhood_guide", name: "ex-ville", args: { area: "Chomedey" }, status: "found", check: (s) => expect(s).toMatchObject({ place: { kind: "ex_ville", address: null, name_match: "exact" }, bike_paths: null, roadwork: null }) },
+  { tool: "laval_neighbourhood_guide", name: "ex-ville typo", args: { area: "chomedy" }, status: "found", check: (s) => expect(s.place).toMatchObject({ ex_ville: "Chomedey", name_match: "approximate" }) },
+  { tool: "laval_neighbourhood_guide", name: "district", args: { area: "district 10" }, status: "found", check: (s) => expect(s.place).toMatchObject({ kind: "district", district: { number: "10" }, ex_ville: null }) },
+  { tool: "laval_neighbourhood_guide", name: "sector", args: { area: "sector 3" }, status: "found", check: (s) => expect(s.place).toMatchObject({ kind: "sector", planning_sector: { number: "3" } }) },
+  { tool: "laval_neighbourhood_guide", name: "area ambiguous", args: { area: "sainte" }, status: "ambiguous", check: (s) => expect(s.candidates.length).toBeGreaterThan(1) },
+  { tool: "laval_neighbourhood_guide", name: "other municipality", args: { area: "Montréal" }, status: "not_found", check: (s) => expect(s.suggestions.length).toBeGreaterThan(0) },
+  { tool: "laval_neighbourhood_guide", name: "category filter", args: { address: A, categories: ["parks"] }, status: "found", check: (s) => expect(s.places.map((p: any) => p.category)).toEqual(["parks"]) },
 ];
 
 const resolveArgs = (a: Record<string, unknown>) => Object.fromEntries(Object.entries(a).map(([k, v]) => [k, v === "@doc" ? docId : v]));
@@ -335,6 +347,8 @@ describe("isError only for the listed cases, with plain messages", () => {
         ["laval_get_zoning", { address: A }],
         ["laval_get_roadwork", { address: A }],
         ["laval_list_permits_near", { address: A }],
+        ["laval_neighbourhood_guide", { address: A }],
+        ["laval_neighbourhood_guide", { area: "Chomedey" }],
       ] as const) {
         const r: any = await c.callTool({ name, arguments: args });
         expect(r.isError, name).toBe(true);

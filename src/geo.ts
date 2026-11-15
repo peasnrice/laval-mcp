@@ -240,3 +240,36 @@ export function distanceToGeometry(p: Pt, g: Geometry): number {
 }
 
 export const bboxContains = (b: Bbox, p: Pt) => p[0] >= b.minx && p[0] <= b.maxx && p[1] >= b.miny && p[1] <= b.maxy;
+
+/** Length of a line in metres. */
+export function lineLength(line: Pt[]): number {
+  let total = 0;
+  for (let k = 1; k < line.length; k++) total += distance(line[k - 1], line[k]);
+  return total;
+}
+
+/** Length of the segment ab that lies within `r` metres of p (the part of ab inside the circle). */
+export function segmentLengthWithin(a: Pt, b: Pt, p: Pt, r: number): number {
+  const dx = b[0] - a[0];
+  const dy = b[1] - a[1];
+  const len2 = dx * dx + dy * dy;
+  if (len2 === 0) return 0;
+  // |a + t(b - a) - p|^2 = r^2, solved for t.
+  const fx = a[0] - p[0];
+  const fy = a[1] - p[1];
+  const B = 2 * (fx * dx + fy * dy);
+  const C = fx * fx + fy * fy - r * r;
+  const disc = B * B - 4 * len2 * C;
+  if (disc <= 0) return 0;
+  const s = Math.sqrt(disc);
+  const t0 = Math.max(0, (-B - s) / (2 * len2));
+  const t1 = Math.min(1, (-B + s) / (2 * len2));
+  return t1 > t0 ? (t1 - t0) * Math.sqrt(len2) : 0;
+}
+
+/** Total length of the geometry's lines that lies within `r` metres of p. */
+export function lengthWithinRadius(g: Geometry, p: Pt, r: number): number {
+  let total = 0;
+  for (const l of g.lines) for (let k = 1; k < l.length; k++) total += segmentLengthWithin(l[k - 1], l[k], p, r);
+  return total;
+}

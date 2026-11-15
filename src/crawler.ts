@@ -1,4 +1,4 @@
-import { DEFAULTS, EXCLUDED_PATH_PREFIXES, SITE_ORIGIN, TOOL_PREFIX, WP_SOURCES, noticesPageUrl, type WpSource } from "./config";
+import { DEFAULTS, EXCLUDED_PATH_PREFIXES, GUIDE_LINKS_KEY, SITE_ORIGIN, TOOL_PREFIX, WP_SOURCES, noticesPageUrl, type WpSource } from "./config";
 import { num, type Env } from "./env";
 import { embed, isPdf, pdfExtract } from "./extract";
 import { BlockedError, BudgetExhausted, PoliteFetcher, asText, type FetchResult, type Fetcher } from "./fetcher";
@@ -151,6 +151,8 @@ export async function runCrawl(env: Env, opts: CrawlOptions): Promise<CrawlRepor
     await step("counts", async () => (report.pending_left = (await store.counts()).pending ?? 0));
     await step("finishRun", () => store.finishRun(runId, report));
     await step("last_run", () => store.setJson("last_run", { at: new Date().toISOString(), report }));
+    // Documents changed: the neighbourhood guide's cached newcomer links may now be stale.
+    if (report.indexed > 0 || report.dead > 0) await step("guide links cache", () => store.deleteMeta(GUIDE_LINKS_KEY));
     await step("releaseLock", () => store.releaseLock("crawl"));
   }
   return report;
