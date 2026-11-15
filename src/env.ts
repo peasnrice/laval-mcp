@@ -14,6 +14,7 @@ export interface Env {
   MAX_REQUESTS_PER_RUN?: string;
   MAX_INDEX_PER_RUN?: string;
   SWEEP_DAYS?: string;
+  DAILY_REQUEST_BUDGET?: string;
   MIN_DELAY_MS?: string;
 }
 

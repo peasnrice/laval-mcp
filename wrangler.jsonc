@@ -10,8 +10,10 @@
   "observability": { "enabled": true, "logs": { "invocation_logs": false } },
   // Workers Paid plan. Remove on Free (and lower MAX_INDEX_PER_RUN).
   "limits": { "cpu_ms": 120000 },
-  // Once a day, 09:00 UTC (04:00/05:00 in Laval): deltas only.
-  "triggers": { "crons": ["0 9 * * *"] },
+  // 09:00 UTC (04:00/05:00 in Laval): daily deltas (must match DAILY_CRON in src/crawler.ts).
+  // :30 every hour: works through the first-time backlog within DAILY_REQUEST_BUDGET;
+  // makes no requests at all once the backlog is empty.
+  "triggers": { "crons": ["0 9 * * *", "30 * * * *"] },
   "d1_databases": [
     {
       "binding": "DB",
@@ -33,7 +35,10 @@
     "MAX_REQUESTS_PER_RUN": "300",
     "MAX_INDEX_PER_RUN": "60",
     // Full "was anything removed?" check every N days (~110 requests).
-    "SWEEP_DAYS": "7"
+    "SWEEP_DAYS": "7",
+    // Bright Data requests per UTC day for the hourly backlog runs ($1.50 per 1,000).
+    // 0 = hourly backlog runs off (set e.g. 500 ≈ $0.75/day once approved).
+    "DAILY_REQUEST_BUDGET": "0"
   }
   // Secrets: ADMIN_TOKEN, BRIGHT_DATA_API_KEY (wrangler secret put …)
 }

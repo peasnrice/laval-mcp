@@ -248,3 +248,87 @@ describe("review fixes", () => {
     spy.mockRestore();
   });
 });
+
+describe("scheduled runs on Cloudflare", () => {
+  const HOURLY = "30 * * * *";
+  it("works through the backlog hourly, then makes no requests once it is empty", async () => {
+    const { runScheduled } = await import("../src/crawler");
+    const { env } = makeEnv({ MAX_INDEX_PER_RUN: "5" } as any);
+    const site = new FakeSite();
+    const store = new Store(env.DB);
+    for (let i = 0; i < 20; i++) {
+      const r: any = await runScheduled(env, HOURLY, new Date(), site);
+      if (r.skipped === "no backlog") break;
+    }
+    expect((await store.counts()).pending ?? 0).toBe(0);
+    expect((await store.counts()).indexed).toBeGreaterThan(10);
+    const before = site.requests;
+    expect(await runScheduled(env, HOURLY, new Date(), site)).toEqual({ skipped: "no backlog" });
+    expect(site.requests).toBe(before);
+  });
+
+  it("stops for the day when the daily request budget is spent", async () => {
+    const { runScheduled } = await import("../src/crawler");
+    const { env } = makeEnv({ DAILY_REQUEST_BUDGET: "6", MAX_INDEX_PER_RUN: "100" } as any);
+    const site = new FakeSite();
+    const day = new Date("2026-11-20T10:30:00Z");
+    for (let i = 0; i < 5; i++) await runScheduled(env, HOURLY, day, site);
+    expect(site.requests).toBeLessThanOrEqual(6);
+    expect(await runScheduled(env, HOURLY, day, site)).toEqual({ skipped: "daily request budget used" });
+    // Next day the budget is fresh.
+    const r: any = await runScheduled(env, HOURLY, new Date("2026-11-21T10:30:00Z"), site);
+    expect(r.skipped).toBeUndefined();
+  });
+
+  it("runs the normal daily crawl on the daily cron", async () => {
+    const { runScheduled, DAILY_CRON } = await import("../src/crawler");
+    const { env } = makeEnv();
+    const r: any = await runScheduled(env, DAILY_CRON, new Date(), new FakeSite());
+    expect(Object.keys(r.discovered)).toContain("press-release");
+  });
+});
+
+describe("D1 load (live failure 2026-11-15: 'D1 DB is overloaded')", () => {
+  it("keeps page bodies out of the batch JSON that D1 parses per field", async () => {
+    const { env } = makeEnv();
+    const db: any = env.DB;
+    const binds: { sql: string; max: number }[] = [];
+    const prepare = db.prepare;
+    db.prepare = (sql: string) => {
+      const st = prepare(sql);
+      const bind = st.bind.bind(st);
+      st.bind = (...args: unknown[]) => {
+        binds.push({ sql, max: Math.max(0, ...args.map((a) => (typeof a === "string" ? a.length : 0))) });
+        return bind(...args);
+      };
+      return st;
+    };
+    const site = new FakeSite();
+    const body = "<p>" + "Collecte, horaires et secteurs de Laval. ".repeat(800) + "</p>"; // ~33 KB each
+    site.wp["pages"] = Array.from({ length: 100 }, (_, i) => ({
+      id: 9200 + i, link: `https://www.laval.ca/page-${i}/`, title: { rendered: `Page ${i}` },
+      date: "2026-10-01T10:00:00", modified: "2026-10-01T10:00:00", content: { rendered: body },
+    }));
+    await runCrawl(env, { trigger: "admin", fetcher: site, maxIndex: 0 });
+    const docJson = binds.filter((b) => /INSERT INTO documents/.test(b.sql)).map((b) => b.max);
+    expect(Math.max(...docJson)).toBeLessThan(60_000); // 100 rows of metadata, no bodies
+    const st = new Store(env.DB);
+    expect(await st.stagedText((await st.getDoc("https://www.laval.ca/page-7/"))!.id)).toContain("Collecte, horaires");
+  });
+
+  it("releases the lock even when D1 fails during cleanup", async () => {
+    const { env } = makeEnv();
+    const db: any = env.DB;
+    const prepare = db.prepare;
+    let fail = true;
+    db.prepare = (sql: string) => {
+      if (fail && /GROUP BY status/.test(sql)) throw new Error("D1_ERROR: D1 DB is overloaded.");
+      return prepare(sql);
+    };
+    const r = await runCrawl(env, { trigger: "admin", fetcher: new FakeSite(), maxIndex: 0 });
+    expect(r.run_id).toBeTruthy();
+    fail = false;
+    const next = await runCrawl(env, { trigger: "admin", fetcher: new FakeSite(), maxIndex: 0 });
+    expect(next.skipped).toBeUndefined();
+  });
+});

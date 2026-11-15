@@ -1,5 +1,5 @@
 import { WebStandardStreamableHTTPServerTransport, createMcpHandler, isLegacyRequest } from "@modelcontextprotocol/server";
-import { runCrawl } from "./crawler";
+import { runCrawl, runScheduled } from "./crawler";
 import { describeEmbedding } from "./extract";
 import type { Env } from "./env";
 import { ICON_SVG, landingPage } from "./landing";
@@ -108,9 +108,7 @@ export default {
     return new Response("Not found", { status: 404 });
   },
 
-  async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(
-      runCrawl(env, { trigger: "cron" }).then((r) => console.log("crawl", JSON.stringify(r))),
-    );
+  async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(runScheduled(env, event.cron).then((r) => console.log("crawl", event.cron, JSON.stringify(r))));
   },
 } satisfies ExportedHandler<Env>;

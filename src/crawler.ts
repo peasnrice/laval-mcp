@@ -50,6 +50,39 @@ const excluded = (url: string) => {
   }
 };
 
+/** Cron expression of the daily delta run (wrangler.jsonc); every other cron is the backlog run. */
+export const DAILY_CRON = "0 9 * * *";
+
+const spentKey = (d: Date) => `spent:${d.toISOString().slice(0, 10)}`;
+
+/** True once every source has been listed in full at least once. */
+async function discoveryDone(store: Store): Promise<boolean> {
+  if ((await store.getMeta("notices_backfilled")) !== "1") return false;
+  for (const src of WP_SOURCES) {
+    const c = await store.getJson<WpCursor>(`wp_cursor:${src.type}`);
+    if (!c || c.pass) return false;
+  }
+  return true;
+}
+
+/**
+ * Scheduled entry point. The daily cron runs the normal delta crawl. The hourly cron
+ * works through the first-time backlog on Cloudflare (no laptop needed), within
+ * DAILY_REQUEST_BUDGET Bright Data requests per UTC day, and does nothing — not even
+ * one request — once discovery is complete and nothing is pending.
+ */
+export async function runScheduled(env: Env, cron: string, now = new Date(), fetcher?: Fetcher): Promise<CrawlReport | { skipped: string }> {
+  const store = new Store(env.DB);
+  if (cron === DAILY_CRON) return runCrawl(env, { trigger: "cron", now, fetcher });
+  const done = await discoveryDone(store);
+  const pending = (await store.counts()).pending ?? 0;
+  if (done && pending === 0) return { skipped: "no backlog" };
+  const left = num(env.DAILY_REQUEST_BUDGET, DEFAULTS.dailyRequestBudget) - Number((await store.getMeta(spentKey(now))) || 0);
+  if (left <= 0) return { skipped: "daily request budget used" };
+  const perRun = num(env.MAX_REQUESTS_PER_RUN, DEFAULTS.maxRequestsPerRun);
+  return runCrawl(env, { trigger: "cron", now, fetcher, indexOnly: done, maxRequests: Math.min(perRun, left) });
+}
+
 export async function runCrawl(env: Env, opts: CrawlOptions): Promise<CrawlReport> {
   const store = new Store(env.DB);
   const runId = crypto.randomUUID();
@@ -67,8 +100,8 @@ export async function runCrawl(env: Env, opts: CrawlOptions): Promise<CrawlRepor
   }
   await store.startRun(runId, opts.trigger);
 
-  const fetcher =
-    opts.fetcher ?? new PoliteFetcher(env, opts.maxRequests ?? num(env.MAX_REQUESTS_PER_RUN, DEFAULTS.maxRequestsPerRun));
+  const budget = opts.maxRequests ?? num(env.MAX_REQUESTS_PER_RUN, DEFAULTS.maxRequestsPerRun);
+  const fetcher = opts.fetcher ? new RunBudget(opts.fetcher, budget) : new PoliteFetcher(env, budget);
   try {
     if (!opts.indexOnly) {
       await checkRobots(store);
@@ -94,13 +127,36 @@ export async function runCrawl(env: Env, opts: CrawlOptions): Promise<CrawlRepor
     }
   } finally {
     report.requests = fetcher.requests;
-    const counts = await store.counts();
-    report.pending_left = counts.pending ?? 0;
-    await store.finishRun(runId, report);
-    await store.setJson("last_run", { at: new Date().toISOString(), report });
-    await store.releaseLock("crawl");
+    report.errors = report.errors.map((m) => m.slice(0, 500));
+    // Each step on its own: a D1 error here (e.g. "overloaded") must not skip the rest,
+    // above all the lock release, or every later run is skipped for lockMs.
+    const step = async (name: string, f: () => Promise<unknown>) => {
+      try {
+        await f();
+      } catch (e) {
+        console.error(`crawl cleanup: ${name} failed`, e instanceof Error ? e.message : e);
+      }
+    };
+    // Every run counts toward today's Bright Data budget (see runScheduled).
+    const sk = spentKey(now);
+    await step("spend", async () => store.setMeta(sk, String(Number((await store.getMeta(sk)) || 0) + report.requests)));
+    await step("counts", async () => (report.pending_left = (await store.counts()).pending ?? 0));
+    await step("finishRun", () => store.finishRun(runId, report));
+    await step("last_run", () => store.setJson("last_run", { at: new Date().toISOString(), report }));
+    await step("releaseLock", () => store.releaseLock("crawl"));
   }
   return report;
+}
+
+/** Applies this run's request budget (and counts only this run) for a supplied fetcher. */
+class RunBudget implements Fetcher {
+  requests = 0;
+  constructor(private inner: Fetcher, private budget: number) {}
+  async get(url: string) {
+    if (this.requests >= this.budget) throw new BudgetExhausted();
+    this.requests++;
+    return this.inner.get(url);
+  }
 }
 
 async function checkRobots(store: Store) {

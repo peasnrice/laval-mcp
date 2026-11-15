@@ -132,7 +132,6 @@ export class Store {
       published_on: d.published_on ?? null,
       date_precision: d.date_precision ?? null,
       source_modified: d.source_modified ?? null,
-      staged: d.staged_text ?? null,
     }));
     const json = JSON.stringify(rows);
     const ids = JSON.stringify(rows.map((r) => r.id));
@@ -174,22 +173,39 @@ export class Store {
              source_modified = excluded.source_modified`,
         )
         .bind(json, now),
-      this.db
-        .prepare(
-          `INSERT INTO staged_text (doc_id, text)
-           SELECT j.value->>'id', j.value->>'staged' FROM json_each(?1) j
-           JOIN documents d ON d.id = j.value->>'id'
-           WHERE j.value->>'staged' IS NOT NULL AND d.status = 'pending'
-           ON CONFLICT(doc_id) DO UPDATE SET text = excluded.text`,
-        )
-        .bind(json),
     ]);
+    await this.stageTexts(items);
     const after = await this.db
       .prepare(`SELECT COUNT(*) AS n FROM documents WHERE id IN (SELECT value FROM json_each(?1)) AND status = 'pending'`)
       .bind(ids)
       .first<{ n: number }>();
     const fresh = before?.fresh ?? 0;
     return { added: fresh, requeued: Math.max(0, (after?.n ?? 0) - (before?.pending_before ?? 0) - fresh) };
+  }
+
+  /**
+   * REST bodies go in one plain statement per document, in size-capped batches. Passing
+   * them inside the JSON above made D1 re-parse megabytes per field and per row, which
+   * tripped "D1 DB is overloaded … within a 10 second window" on real pages (2026-11-15).
+   */
+  private async stageTexts(items: Discovered[]): Promise<void> {
+    const sql = `INSERT INTO staged_text (doc_id, text)
+       SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM documents WHERE id = ?1 AND status = 'pending')
+       ON CONFLICT(doc_id) DO UPDATE SET text = excluded.text`;
+    let batch: D1PreparedStatement[] = [];
+    let bytes = 0;
+    for (const d of items) {
+      if (!d.staged_text) continue;
+      const n = byteLength(d.staged_text);
+      if (batch.length && bytes + n > DEFAULTS.maxJsonParamBytes) {
+        await this.db.batch(batch);
+        batch = [];
+        bytes = 0;
+      }
+      batch.push(this.db.prepare(sql).bind(d.id, d.staged_text));
+      bytes += n;
+    }
+    if (batch.length) await this.db.batch(batch);
   }
 
   async pending(limit: number): Promise<DocRow[]> {

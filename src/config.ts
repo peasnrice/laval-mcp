@@ -72,6 +72,8 @@ export const KIND_PRIORITY: Kind[] = [
 // Tunables (overridable via env vars, see wrangler.jsonc)
 export const DEFAULTS = {
   maxRequestsPerRun: 300,
+  /** Bright Data requests per UTC day for the hourly backlog runs (≈ $0.75 at $1.50/1K). */
+  dailyRequestBudget: 500,
   maxIndexPerRun: 60,
   sweepDays: 7,
   minDelayMs: 4000, // direct mode only
