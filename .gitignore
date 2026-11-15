@@ -1,0 +1,6 @@
+.bd_cache/
+node_modules/
+.dev.vars
+.wrangler/
+.admin-token
+.claude/settings.local.json

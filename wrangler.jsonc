@@ -1,0 +1,39 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "laval-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_compat"],
+  // Invocation logs record each request's method and URL (developers.cloudflare.com/
+  // workers/observability/logs/workers-logs/); off, so only our own console output is
+  // kept, and that never contains a question (see logErrorName).
+  "observability": { "enabled": true, "logs": { "invocation_logs": false } },
+  // Workers Paid plan. Remove on Free (and lower MAX_INDEX_PER_RUN).
+  "limits": { "cpu_ms": 120000 },
+  // Once a day, 09:00 UTC (04:00/05:00 in Laval): deltas only.
+  "triggers": { "crons": ["0 9 * * *"] },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "laval-mcp",
+      "database_id": "REPLACE_WITH_DATABASE_ID",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vectorize": [{ "binding": "VECTORIZE", "index_name": "laval-mcp", "remote": true }],
+  "ai": { "binding": "AI" },
+  "ratelimits": [
+    { "name": "MCP_RATE_LIMITER", "namespace_id": "1001", "simple": { "limit": 60, "period": 60 } }
+  ],
+  "vars": {
+    // "brightdata" until the city allows our crawler, then "direct".
+    "FETCH_MODE": "brightdata",
+    "BRIGHTDATA_ZONE": "web_unlocker",
+    "PROJECT_URL": "",
+    "MAX_REQUESTS_PER_RUN": "300",
+    "MAX_INDEX_PER_RUN": "60",
+    // Full "was anything removed?" check every N days (~110 requests).
+    "SWEEP_DAYS": "7"
+  }
+  // Secrets: ADMIN_TOKEN, BRIGHT_DATA_API_KEY (wrangler secret put …)
+}
