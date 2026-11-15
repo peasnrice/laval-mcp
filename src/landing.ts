@@ -19,6 +19,7 @@ const T = {
     covered: "Ce qui est couvert",
     coveredList: "Communiqués de presse, avis publics, règlements, documents du greffe (ordres du jour et procès-verbaux), pages de services et leurs PDF. Mis à jour une fois par jour.",
     examples: "Exemples de questions",
+    prompts: "Dans Claude et d'autres assistants, des raccourcis prêts à l'emploi apparaissent aussi dans le menu du connecteur : quoi de neuf, trouver un règlement, décisions du conseil, expliquer un document.",
     ex: ["Quels avis publics ont été publiés cette semaine?", "Que dit la nouvelle politique de déneigement?", "Quand le comité exécutif s'est-il réuni dernièrement et qu'a-t-il décidé?"],
     limits: "Limites et confidentialité",
     limitsText: `Service non officiel, non affilié à la Ville de ${CITY_NAME}. Ce n'est pas un avis juridique : pour toute information officielle, joignez la Ville au ${CITY_PHONE}. Urgences : 9-1-1. Aucun compte requis. Vos questions ne sont pas enregistrées par ce service; seuls des journaux techniques sans vos questions sont gardés pour une durée limitée chez Cloudflare. L'assistant que vous utilisez a ses propres règles de confidentialité.`,
@@ -34,6 +35,7 @@ const T = {
     covered: "What's covered",
     coveredList: "Press releases, public notices, by-laws, clerk's documents (agendas and minutes), service pages and their PDFs. Refreshed once a day.",
     examples: "Example questions",
+    prompts: "In Claude and other assistants, ready-made shortcuts also appear in the connector's menu: what's new, find a by-law, council decisions, explain a document.",
     ex: ["Which public notices were published this week?", "What does the new snow-removal policy say?", "When did the executive committee last meet and what did it decide?"],
     limits: "Limits and privacy",
     limitsText: `Unofficial service, not affiliated with the City of ${CITY_NAME}. Not legal advice: for anything official, contact the City at ${CITY_PHONE}. Emergencies: 9-1-1. No account needed. This service does not record your questions; only technical logs without your questions are kept for a limited time at Cloudflare. The assistant you use has its own privacy rules.`,
@@ -67,7 +69,7 @@ a{color:var(--accent)}.muted{color:var(--muted)}li{margin:.3rem 0}
 <li><b>Claude Code</b>: <code>claude mcp add --transport http ${TOOL_PREFIX} ${esc(mcp)}</code></li>
 <li><b>Cursor / VS Code</b>: <code>{"url": "${esc(mcp)}"}</code></li></ul>
 <h2>${t.covered}</h2><p>${t.coveredList}</p>
-<h2>${t.examples}</h2><ul>${t.ex.map((e) => `<li>${esc(e)}</li>`).join("")}</ul>
+<h2>${t.examples}</h2><ul>${t.ex.map((e) => `<li>${esc(e)}</li>`).join("")}</ul><p>${esc(t.prompts)}</p>
 <h2>${t.status}</h2><div class="card"><ul>
 <li>Index: ${s.indexed} documents${s.pending ? ` (+${s.pending} en attente / pending)` : ""}</li>
 <li>${lang === "fr" ? "Dernière mise à jour" : "Last refresh"}: ${s.lastRun ? esc(s.lastRun.slice(0, 16).replace("T", " ")) + " UTC" : "—"}</li>

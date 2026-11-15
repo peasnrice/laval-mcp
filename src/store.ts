@@ -351,6 +351,28 @@ export class Store {
       .first<DocRow>();
   }
 
+  /** Completion: ids of indexed documents starting with a hex prefix. */
+  async idsByPrefix(prefix: string, limit = 20): Promise<string[]> {
+    const p = prefix.toLowerCase().replace(/[^0-9a-f]/g, "");
+    const r = await this.db
+      .prepare("SELECT id FROM documents WHERE status = 'indexed' AND id LIKE ?1 || '%' ORDER BY id LIMIT ?2")
+      .bind(p, limit)
+      .all<{ id: string }>();
+    return r.results.map((x) => x.id);
+  }
+
+  /** Completion: URLs of indexed documents whose title or URL contains the text, newest first. */
+  async urlsMatching(text: string, limit = 20): Promise<string[]> {
+    const t = text.trim().slice(0, 200).replace(/[\\%_]/g, (c) => `\\${c}`);
+    const r = await this.db
+      .prepare(
+        "SELECT url FROM documents WHERE status = 'indexed' AND (title LIKE '%' || ?1 || '%' ESCAPE '\\' OR url LIKE '%' || ?1 || '%' ESCAPE '\\') ORDER BY published_on DESC LIMIT ?2",
+      )
+      .bind(t, limit)
+      .all<{ url: string }>();
+    return r.results.map((x) => x.url);
+  }
+
   async getText(id: string): Promise<string | null> {
     const r = await this.db.prepare("SELECT text FROM document_text WHERE doc_id = ?").bind(id).first<{ text: string }>();
     return r?.text ?? null;
