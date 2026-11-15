@@ -131,9 +131,26 @@ const DEFAULT_UPDATE_KINDS: Kind[] = ["news_release", "public_notice", "council_
 const daysAgo = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString().slice(0, 10);
 const fail = (text: string) => ({ content: [{ type: "text" as const, text }], isError: true });
 
+const UNAVAILABLE = `The ${CITY_NAME} information service is temporarily unavailable. Please try again later, or contact the City directly: ${CITY_PHONE} / ${SITE_ORIGIN}.`;
+
 function unexpected(e: unknown) {
   logErrorName("tool error", e);
-  return fail(`The ${CITY_NAME} information service is temporarily unavailable. Please try again later, or contact the City directly: ${CITY_PHONE} / ${SITE_ORIGIN}.`);
+  return fail(UNAVAILABLE);
+}
+
+/**
+ * For resource, prompt and completion handlers: protocol errors pass through; anything else is logged by
+ * name only and becomes a generic -32603, or `fallback` when one is given (completions never throw).
+ */
+async function guard<T>(tag: string, fn: () => Promise<T>, fallback?: T): Promise<T> {
+  try {
+    return await fn();
+  } catch (e) {
+    if (fallback === undefined && e instanceof ProtocolError) throw e;
+    logErrorName(tag, e);
+    if (fallback !== undefined) return fallback;
+    throw new ProtocolError(ProtocolErrorCode.InternalError, UNAVAILABLE);
+  }
 }
 
 export function buildServer(env: Env, origin: string): McpServer {
@@ -317,7 +334,7 @@ function registerResources(server: McpServer, store: Store) {
       annotations: { audience: ["user", "assistant"], priority: 0.6 },
       cacheHint: { ttlMs: 15 * 60_000 },
     },
-    async (uri) => {
+    (uri) => guard("resource error", async () => {
       const counts = await store.counts();
       const lastRun = await store.getJson<{ at: string }>("last_run");
       const text = `# ${CITY_NAME} public documents (unofficial)
@@ -337,7 +354,7 @@ ${CITY_PHONE} · ${CITY_CONTACT_URL} · Emergencies: 9-1-1
 ## How to use
 ${INSTRUCTIONS}`;
       return { contents: [{ uri: uri.href, mimeType: MARKDOWN, text }] };
-    },
+    }),
   );
 
   server.registerResource(
@@ -350,17 +367,17 @@ ${INSTRUCTIONS}`;
       annotations: { audience: ["user", "assistant"], priority: 0.8 },
       cacheHint: { ttlMs: 15 * 60_000 },
     },
-    async (uri) => {
+    (uri) => guard("resource error", async () => {
       const u = await loadUpdates(store, { since: daysAgo(30), kinds: DEFAULT_UPDATE_KINDS, include_updated: true, limit: 50, offset: 0 });
       return { contents: [{ uri: uri.href, mimeType: MARKDOWN, text: updatesMarkdown(u).text }] };
-    },
+    }),
   );
 
   server.registerResource(
     "document",
     new ResourceTemplate("laval://document/{id}", {
       list: undefined, // ~8k documents: reachable by id, search and resource links, not listed
-      complete: { id: (value) => store.idsByPrefix(value) },
+      complete: { id: (value) => guard("completion error", () => store.idsByPrefix(value), []) },
     }),
     {
       title: `${CITY_NAME} document`,
@@ -368,11 +385,11 @@ ${INSTRUCTIONS}`;
       mimeType: MARKDOWN,
       cacheHint: { ttlMs: HOUR },
     },
-    async (uri, vars) => {
+    (uri, vars) => guard("resource error", async () => {
       const id = String(Array.isArray(vars.id) ? vars.id[0] : vars.id ?? "");
       const { text } = await readDocument(store, uri.href, id);
       return { contents: [{ uri: uri.href, mimeType: MARKDOWN, text }] };
-    },
+    }),
   );
 }
 
@@ -446,11 +463,24 @@ function registerPrompts(server: McpServer, store: Store) {
       description: "Plain-language explanation of one document; the document is attached to the prompt.",
       argsSchema: z.object({
         id_or_url: completable(z.string().min(4).max(2000).describe("Document id or laval.ca URL (from search results)"), (value) =>
-          DOC_ID.test(value) || /^[0-9a-f]{1,15}$/i.test(value) ? store.idsByPrefix(value) : store.urlsMatching(value),
+          guard(
+            "completion error",
+            async () => {
+              const hex = /^[0-9a-f]+$/i.test(value);
+              if (hex && value.length === 16) {
+                const exact = await store.idsByPrefix(value);
+                if (exact.length) return exact;
+              }
+              const urls = await store.urlsMatching(value);
+              const ids = hex ? await store.idsByPrefix(value) : [];
+              return [...new Set([...urls, ...ids])].slice(0, 20);
+            },
+            [] as string[],
+          ),
         ),
       }),
     },
-    async ({ id_or_url }) => {
+    ({ id_or_url }) => guard("prompt error", async () => {
       const found = await store.getDoc(id_or_url.trim());
       if (!found) throw new ProtocolError(ProtocolErrorCode.InvalidParams, `No indexed document with id or URL "${id_or_url}". Search for it first.`);
       const uri = docUri(found.id);
@@ -462,6 +492,6 @@ function registerPrompts(server: McpServer, store: Store) {
           user(`Explain this ${CITY_NAME} document in plain language: what it is, what it decides or announces, who it affects, and any dates, amounts or deadlines. ${cite} If it is long, use ${G} with id ${found.id} to read further.`),
         ],
       };
-    },
+    }),
   );
 }

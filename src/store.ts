@@ -353,7 +353,8 @@ export class Store {
 
   /** Completion: ids of indexed documents starting with a hex prefix. */
   async idsByPrefix(prefix: string, limit = 20): Promise<string[]> {
-    const p = prefix.toLowerCase().replace(/[^0-9a-f]/g, "");
+    const p = prefix.toLowerCase();
+    if (!/^[0-9a-f]*$/.test(p)) return [];
     const r = await this.db
       .prepare("SELECT id FROM documents WHERE status = 'indexed' AND id LIKE ?1 || '%' ORDER BY id LIMIT ?2")
       .bind(p, limit)
